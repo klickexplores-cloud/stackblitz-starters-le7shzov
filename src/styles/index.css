@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --c-burgundy: 84 31 43;      /* #541F2B */
+  --c-burgundy-dark: 61 22 31;
+  --c-cream: 233 221 201;      /* #E9DDC9 */
+  --c-gold: 198 161 91;        /* #C6A15B */
+  --c-ink: 23 23 23;           /* #171717 */
+  --c-soft: 245 245 245;       /* #F5F5F5 */
+}
+
+@layer base {
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  body { @apply bg-white font-sans text-ink antialiased; }
+  h1, h2, h3 { @apply font-serif; }
+  ::selection { background: rgb(var(--c-gold) / .35); }
+  :focus-visible { outline: 2px solid rgb(var(--c-burgundy)); outline-offset: 3px; }
+  img { @apply select-none; }
+}
+
+@layer components {
+  .container-x { @apply mx-auto w-full max-w-[1600px] px-4 md:px-6; }
+  .eyebrow { @apply text-[11px] font-medium uppercase tracking-[0.22em] text-burgundy; }
+  .btn-pill {
+    @apply inline-flex items-center justify-center gap-2 rounded-full border border-current px-6 py-2.5
+           text-[12px] font-medium uppercase tracking-[0.14em] transition-colors duration-200;
+  }
+  .btn-solid {
+    @apply inline-flex w-full items-center justify-center gap-2 bg-burgundy px-6 py-3.5 text-[12px] font-medium
+           uppercase tracking-[0.16em] text-white transition-colors duration-200 hover:bg-burgundy-dark
+           disabled:cursor-not-allowed disabled:bg-ink/30;
+  }
+  .btn-outline {
+    @apply inline-flex w-full items-center justify-center gap-2 border border-ink px-6 py-3.5 text-[12px] font-medium
+           uppercase tracking-[0.16em] transition-colors duration-200 hover:bg-ink hover:text-white
+           disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .field { @apply w-full border-0 border-b border-ink bg-transparent px-0 py-2 text-sm outline-none placeholder:text-ink/40 focus:border-burgundy; }
+  .skeleton { @apply animate-shimmer bg-[length:800px_100%] bg-[linear-gradient(90deg,#f5f5f5_0%,#ececec_50%,#f5f5f5_100%)]; }
+}
+
+.page-enter { animation: fadeIn .45s ease both; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .page-enter, .animate-marquee, .animate-shimmer { animation: none !important; }
+}
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }

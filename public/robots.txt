@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /cart
+Disallow: /checkout
+
+# Sitemap is generated at build/deploy time in Phase 6 from published Firestore products.

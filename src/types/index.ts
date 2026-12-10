@@ -1,0 +1,97 @@
+export type Status = 'draft' | 'published';
+
+export interface Media {
+  id: string;
+  name: string;
+  url: string;
+  publicId?: string; // Cloudinary public id (used for replace/delete)
+  alt: string;
+  folder?: string;
+  width?: number;
+  height?: number;
+  version: number; // bumped on replace → cache-busts every consumer
+}
+
+export interface SizeOption { label: string; stock: number }
+export interface ColourOption { name: string; hex: string }
+
+export interface Product {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  categoryId: string;
+  price: number; // GHS, major units
+  salePrice?: number | null;
+  imageIds: string[]; // ordered media ids; [0] primary, [1] hover image
+  sizes: SizeOption[];
+  colours: ColourOption[];
+  specs: { label: string; value: string }[];
+  featured?: boolean;
+  bestSeller?: boolean;
+  isNew?: boolean;
+  status: Status;
+  seo?: { title?: string; description?: string; ogImageId?: string };
+  createdAt?: number;
+}
+
+export interface Category {
+  id: string;
+  slug: string;
+  name: string;
+  imageId?: string;
+  order: number;
+  visible: boolean;
+  /** 'smart' categories collect products by rule instead of by categoryId */
+  rule?: 'new' | 'sale' | 'bestseller' | 'featured';
+  description?: string;
+}
+
+export interface NavItem { label: string; href: string; dropdown?: 'collections' }
+
+export interface SiteSettings {
+  brandName: string;
+  tagline: string;
+  logoUrl?: string; // optional CMS override of /logo-color.png
+  announcement: string[];
+  contact: { email: string; phone: string; whatsapp: string; address: string; hours?: string };
+  social: { instagram?: string; facebook?: string; tiktok?: string };
+  navigation: NavItem[];
+  currency: string;
+  freeDeliveryThreshold?: number;
+  theme?: { burgundy?: string; cream?: string; gold?: string };
+}
+
+export type SectionType =
+  | 'hero_split' | 'product_row' | 'editorial_tiles' | 'category_tiles'
+  | 'promo_banner' | 'brand_intro' | 'newsletter';
+
+export interface Cta { label: string; href: string }
+export interface HomepageSection {
+  id: string;
+  type: SectionType;
+  order: number;
+  visible: boolean;
+  status: Status;
+  config: Record<string, any>;
+}
+
+export interface InfoPage { id: string; slug: string; title: string; body: string; status: Status }
+
+export interface ContentState {
+  ready: boolean;
+  settings: SiteSettings;
+  categories: Category[];
+  products: Product[];
+  sections: HomepageSection[];
+  media: Record<string, Media>;
+  pages: InfoPage[];
+}
+
+export interface CartLine {
+  key: string;
+  productId: string;
+  size: string;
+  colour: string;
+  qty: number;
+}
