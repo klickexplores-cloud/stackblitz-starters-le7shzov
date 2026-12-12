@@ -15,6 +15,7 @@ export interface Media {
 }
 
 export interface SizeOption { label: string; stock: number }
+export interface VariantStock { size: string; colour: string; stock: number }
 export interface ColourOption { name: string; hex: string }
 
 export interface Product {
@@ -28,6 +29,7 @@ export interface Product {
   imageIds: string[]; // ordered media ids; [0] primary, [1] hover image
   sizes: SizeOption[];
   colours: ColourOption[];
+  variantStock?: VariantStock[];
   specs: { label: string; value: string }[];
   featured?: boolean;
   bestSeller?: boolean;
@@ -92,6 +94,7 @@ export interface ContentState {
 export interface CartLine {
   key: string;
   productId: string;
+  name?: string;
   size: string;
   colour: string;
   qty: number;

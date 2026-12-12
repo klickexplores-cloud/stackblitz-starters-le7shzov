@@ -29,10 +29,10 @@ service cloud.firestore {
     match /{collectionName}/{documentId} {
       allow read: if isStorefrontCollection(collectionName) && resource.data.status == 'published';
       allow read: if isStorefrontCollection(collectionName) && isAdministrator();
-      allow create, update: if isStorefrontCollection(collectionName) && collectionName != 'pages'
+      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products'])
         && isAdministrator()
         && request.resource.data.status in ['draft', 'published'];
-      allow delete: if isStorefrontCollection(collectionName) && isAdministrator();
+      allow delete: if isStorefrontCollection(collectionName) && collectionName != 'products' && isAdministrator();
     }
 
     function publicPageFields() {
@@ -77,6 +77,243 @@ service cloud.firestore {
       allow create: if isAdministrator()
         && request.resource.data.keys().hasOnly(['pageId'])
         && request.resource.data.pageId is string;
+    }
+
+    function validStock(count) {
+      return count is int && count >= 0 && count <= 999999;
+    }
+
+    function validProductSize(entry) {
+      return entry.keys().hasOnly(['label', 'stock']) && entry.label is string
+        && validStock(entry.stock);
+    }
+
+    function validProductColour(entry) {
+      return entry.keys().hasOnly(['name', 'hex']) && entry.name is string
+        && entry.hex is string && entry.hex.matches('^#[a-fA-F0-9]{6}$');
+    }
+
+    function validProductVariant(entry) {
+      return entry.keys().hasOnly(['size', 'colour', 'stock']) && entry.size is string
+        && entry.colour is string && validStock(entry.stock);
+    }
+
+    function validProductSpec(entry) {
+      return entry.keys().hasOnly(['label', 'value']) && entry.label is string && entry.value is string;
+    }
+
+    function validProductImage(entry) {
+      return entry is string && entry.matches('^[^/]{1,150}$');
+    }
+
+    // Bounded lists keep validation within Firestore's expression budget.
+    function validProductSizeList(rows) {
+      let count = rows.size();
+      return rows is list && count <= 8 && (count == 0 ||
+        validProductSize(rows[0]) && (count <= 1 ||
+          validProductSize(rows[1]) && (count <= 2 ||
+          validProductSize(rows[2]) && (count <= 3 ||
+          validProductSize(rows[3]) && (count <= 4 ||
+          validProductSize(rows[4]) && (count <= 5 ||
+          validProductSize(rows[5]) && (count <= 6 ||
+          validProductSize(rows[6]) && (count <= 7 ||
+          validProductSize(rows[7])))))))));
+    }
+
+    function validProductColourList(rows) {
+      let count = rows.size();
+      return rows is list && count <= 6 && (count == 0 ||
+        validProductColour(rows[0]) && (count <= 1 ||
+          validProductColour(rows[1]) && (count <= 2 ||
+          validProductColour(rows[2]) && (count <= 3 ||
+          validProductColour(rows[3]) && (count <= 4 ||
+          validProductColour(rows[4]) && (count <= 5 ||
+          validProductColour(rows[5])))))));
+    }
+
+    function validProductVariantList(rows) {
+      let count = rows.size();
+      return rows is list && count <= 12 && (count == 0 ||
+        validProductVariant(rows[0]) && (count <= 1 ||
+          validProductVariant(rows[1]) && (count <= 2 ||
+          validProductVariant(rows[2]) && (count <= 3 ||
+          validProductVariant(rows[3]) && (count <= 4 ||
+          validProductVariant(rows[4]) && (count <= 5 ||
+          validProductVariant(rows[5]) && (count <= 6 ||
+          validProductVariant(rows[6]) && (count <= 7 ||
+          validProductVariant(rows[7]) && (count <= 8 ||
+          validProductVariant(rows[8]) && (count <= 9 ||
+          validProductVariant(rows[9]) && (count <= 10 ||
+          validProductVariant(rows[10]) && (count <= 11 ||
+          validProductVariant(rows[11])))))))))))));
+    }
+
+    function validProductSpecList(rows) {
+      let count = rows.size();
+      return rows is list && count <= 4 && (count == 0 ||
+        validProductSpec(rows[0]) && (count <= 1 ||
+          validProductSpec(rows[1]) && (count <= 2 ||
+          validProductSpec(rows[2]) && (count <= 3 ||
+          validProductSpec(rows[3])))));
+    }
+
+    function validProductImageList(rows) {
+      let count = rows.size();
+      return rows is list && count <= 6 && (count == 0 ||
+        validProductImage(rows[0]) && (count <= 1 ||
+          validProductImage(rows[1]) && (count <= 2 ||
+          validProductImage(rows[2]) && (count <= 3 ||
+          validProductImage(rows[3]) && (count <= 4 ||
+          validProductImage(rows[4]) && (count <= 5 ||
+          validProductImage(rows[5])))))));
+    }
+
+    function validProductFields(productId, product) {
+      let seo = product.get('seo', {});
+      let price = product.get('price', 0);
+      let sale = product.get('salePrice', null);
+      return product.keys().hasOnly(['id', 'status', 'slug', 'name', 'description', 'categoryId', 'price',
+          'salePrice', 'imageIds', 'sizes', 'colours', 'variantStock', 'specs', 'featured', 'bestSeller', 'isNew', 'seo', 'createdAt'])
+        && product.id == productId && product.slug is string && product.slug.size() <= 100
+        && product.slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$')
+        && product.name is string && product.name.size() > 0 && product.name.size() <= 150
+        && product.description is string && product.description.size() <= 10000
+        && product.categoryId is string && product.categoryId.matches('^[^/]{1,150}$')
+        && price is number && price > 0 && price <= 1000000
+        && (sale == null || (sale is number && sale > 0 && sale < price))
+        && product.get('featured', false) is bool && product.get('bestSeller', false) is bool
+        && product.get('isNew', false) is bool && product.get('createdAt', 0) is number
+        && seo.keys().hasOnly(['title', 'description', 'ogImageId'])
+        && seo.get('title', '') is string && seo.get('description', '') is string && seo.get('ogImageId', '') is string
+        && product.sizes is list && product.sizes.size() > 0
+        && validProductColourList(product.colours)
+        && product.imageIds.size() > 0 && validProductImageList(product.imageIds);
+    }
+
+    function productStock(product) {
+      return {'sizes': product.get('sizes', []), 'variantStock': product.get('variantStock', [])};
+    }
+
+    function sameStock(first, second) {
+      return productStock(first).diff(productStock(second)).affectedKeys().size() == 0;
+    }
+
+    function validStockAdjustment(entry, before, after) {
+      return entry.keys().hasOnly(['before', 'after', 'actor', 'at', 'reason'])
+        && entry.actor == request.auth.uid && entry.at == request.time
+        && entry.reason is string && entry.reason.size() > 0 && entry.reason.size() <= 300
+        && entry.before == productStock(before) && entry.after == productStock(after)
+        && entry.before != entry.after;
+    }
+
+    function hasStockAudit(productId, revision, before, after) {
+      let path = /databases/$(database)/documents/products/$(productId)/stock_adjustments/$(revision);
+      return sameStock(before, after)
+        || (!exists(path) && existsAfter(path));
+    }
+
+    function nextProductRevision(productId) {
+      let path = /databases/$(database)/documents/product_drafts/$(productId);
+      let next = getAfter(path).data;
+      return next.revision is string && next.revision.matches('^[a-f0-9-]{36}$')
+        && (!exists(path) || next.revision != get(path).data.revision);
+    }
+
+    function validProductPublication(productId, before) {
+      let after = request.resource.data;
+      let draftPath = /databases/$(database)/documents/product_drafts/$(productId);
+      let draft = getAfter(draftPath).data;
+      let saved = get(draftPath).data;
+      let claim = /databases/$(database)/documents/product_slug_claims/$(after.slug);
+      return after.status == 'published' && before.get('status', '') != 'archived'
+        && validProductFields(productId, after)
+        && (before.get('slug', '') == '' || before.slug == after.slug)
+        && nextProductRevision(productId) && draft.archived == false
+        && sameStock(after, saved.fields) && after.specs == saved.fields.get('specs', [])
+        && getAfter(claim).data.productId == productId
+        && hasStockAudit(productId, draft.revision, before, after);
+    }
+
+    function hasProductArchive(productId) {
+      let path = /databases/$(database)/documents/product_legacy/$(productId);
+      let slug = request.resource.data.slug;
+      let claim = /databases/$(database)/documents/product_slug_claims/$(slug);
+      return (exists(claim) && get(claim).data.productId == productId)
+        || exists(path) || getAfter(path).data == resource.data;
+    }
+
+    match /products/{productId} {
+      allow create: if isAdministrator() && (request.resource.data.status == 'draft' || validProductPublication(productId, {}));
+      allow update: if isAdministrator() && (
+        (request.resource.data.status in ['draft', 'archived']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+        || (validProductPublication(productId, resource.data) && hasProductArchive(productId))
+      );
+
+      match /stock_adjustments/{revision} {
+        allow read: if isAdministrator();
+        allow create: if isAdministrator() && adjustmentMatchesPublication(productId, revision);
+      }
+    }
+
+    function adjustmentMatchesPublication(productId, revision) {
+      let path = /databases/$(database)/documents/products/$(productId);
+      let draft = getAfter(/databases/$(database)/documents/product_drafts/$(productId)).data;
+      let after = getAfter(path).data;
+      return draft.revision == revision && after.status == 'published'
+        && nextProductRevision(productId)
+        && validStockAdjustment(request.resource.data, exists(path) ? get(path).data : {}, after);
+    }
+
+    match /product_drafts/{productId} {
+      allow read: if isAdministrator();
+      allow create: if isAdministrator() && validProductDraft() && validDraftInventory(productId)
+        && validProductSpecList(request.resource.data.fields.get('specs', []));
+      allow update: if isAdministrator() && validProductDraft()
+        && (sameStock(resource.data.fields, request.resource.data.fields) || validDraftInventory(productId))
+        && (resource.data.fields.get('specs', []) == request.resource.data.fields.get('specs', [])
+          || validProductSpecList(request.resource.data.fields.get('specs', [])));
+    }
+
+    function validDraftInventory(productId) {
+      let fields = request.resource.data.fields;
+      let variants = fields.get('variantStock', []);
+      let path = /databases/$(database)/documents/product_variant_drafts/$(productId);
+      return validProductSizeList(fields.get('sizes', []))
+        && (variants == [] || getAfter(path).data.rows == variants);
+    }
+
+    // Variant counts are validated separately before a linked draft can publish.
+    match /product_variant_drafts/{productId} {
+      allow create, update: if isAdministrator()
+        && request.resource.data.keys().hasOnly(['rows'])
+        && validProductVariantList(request.resource.data.rows);
+    }
+
+    function validProductDraft() {
+      return request.resource.data.keys().hasOnly(['fields', 'archived', 'revision', 'updatedAt', 'stockReason'])
+        && request.resource.data.fields is map && request.resource.data.archived is bool
+        && request.resource.data.get('stockReason', '') is string && request.resource.data.get('stockReason', '').size() <= 300
+        && request.resource.data.revision is string && request.resource.data.updatedAt == request.time;
+    }
+
+    match /product_slug_claims/{slug} {
+      allow get: if isAdministrator();
+      allow create: if isAdministrator() && request.resource.data.keys().hasOnly(['productId'])
+        && request.resource.data.productId is string && validProductSlugClaim(slug, request.resource.data.productId);
+    }
+
+    function validProductSlugClaim(slug, productId) {
+      let path = /databases/$(database)/documents/products/$(productId);
+      let published = getAfter(path).data;
+      return published.status == 'published' && published.slug == slug
+        && (!exists(path) || published != get(path).data);
+    }
+
+    match /product_legacy/{productId} {
+      allow get: if isAdministrator();
+      allow create: if isAdministrator()
+        && request.resource.data == get(/databases/$(database)/documents/products/$(productId)).data;
     }
 
     match /administrators/{uid} {

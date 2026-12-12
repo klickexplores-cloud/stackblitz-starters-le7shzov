@@ -4,6 +4,7 @@ import { useContent } from '../context/ContentContext';
 import { useCart } from '../context/CartContext';
 import { useSeo } from '../hooks/useSeo';
 import { discountPct, effectivePrice, inStock, isOnSale, money } from '../lib/format';
+import { remainingFor, stockFor } from '../lib/productStock';
 import { waLink } from '../lib/whatsapp';
 import { Empty, Icon } from '../components/common/ui';
 import Gallery from '../components/product/Gallery';
@@ -12,7 +13,7 @@ import ProductGrid from '../components/product/ProductGrid';
 export default function ProductDetail() {
   const { slug } = useParams();
   const { products, categories, settings, img } = useContent();
-  const { add } = useCart();
+  const { add, lines } = useCart();
   const nav = useNavigate();
   const p = products.find((x) => x.slug === slug);
   const [size, setSize] = useState('');
@@ -49,13 +50,17 @@ export default function ProductDetail() {
 
   if (!p) return <Empty title="Product not found" text="It may have been unpublished or moved." action={<Link className="btn-pill" to="/shop">Back to shop</Link>} />;
 
-  const sel = p.sizes.find((s) => s.label === size);
+  const selectedStock = size ? stockFor(p, size, colour) : 0;
   const sold = !inStock(p);
   const wa = waLink(settings.contact.whatsapp, `Hello, I'm interested in "${p.name}"${size ? ` (size ${size})` : ''}. ${window.location.href}`);
 
   const submit = (buyNow: boolean) => {
     if (!size) { setErr('Please choose a size.'); return; }
-    if (!sel || sel.stock <= 0) { setErr('That size is currently unavailable.'); return; }
+    if (!selectedStock) { setErr('That size and colour are currently unavailable.'); return; }
+    if (qty > remainingFor(lines, p, size, colour)) {
+      setErr('The requested quantity exceeds available stock, including items already in your cart.');
+      return;
+    }
     setErr('');
     add(p, size, colour, qty);
     if (buyNow) nav('/cart'); else setAdded(true);
@@ -88,7 +93,7 @@ export default function ProductDetail() {
               <p className="eyebrow mb-3">Colour — <span className="text-ink">{colour}</span></p>
               <div className="flex gap-2.5">
                 {p.colours.map((c) => (
-                  <button key={c.name} onClick={() => setColour(c.name)} aria-label={c.name} aria-pressed={colour === c.name}
+                  <button key={c.name} onClick={() => { setColour(c.name); setAdded(false); setErr(''); setQty(1); }} aria-label={c.name} aria-pressed={colour === c.name}
                     className={`h-9 w-9 rounded-full border p-0.5 ${colour === c.name ? 'border-burgundy' : 'border-ink/20'}`}>
                     <span className="block h-full w-full rounded-full border border-ink/10" style={{ background: c.hex }} />
                   </button>))}
@@ -99,12 +104,13 @@ export default function ProductDetail() {
             <p className="eyebrow mb-3">Size</p>
             <div className="flex flex-wrap gap-2">
               {p.sizes.map((s) => (
-                <button key={s.label} disabled={s.stock <= 0} onClick={() => { setSize(s.label); setErr(''); setAdded(false); setQty((q) => Math.min(q, s.stock)); }} aria-pressed={size === s.label}
+                <button key={s.label} disabled={stockFor(p, s.label, colour) <= 0} onClick={() => { setSize(s.label); setErr(''); setAdded(false); setQty((q) => Math.min(q, stockFor(p, s.label, colour))); }} aria-pressed={size === s.label}
                   className={`min-w-12 border px-3 py-2.5 text-sm transition-colors ${size === s.label ? 'border-burgundy bg-burgundy text-white' : 'border-ink/25 hover:border-ink'} disabled:cursor-not-allowed disabled:border-ink/10 disabled:text-ink/25 disabled:line-through`}>
                   {s.label}
                 </button>))}
             </div>
-            {sel && sel.stock > 0 && sel.stock <= 3 && <p className="mt-2 text-xs text-burgundy">Only {sel.stock} left in this size</p>}
+            {size && selectedStock === 0 && <p className="mt-2 text-xs text-burgundy">This size and colour are currently unavailable.</p>}
+            {selectedStock > 0 && selectedStock <= 3 && <p className="mt-2 text-xs text-burgundy">Only {selectedStock} left in this size</p>}
           </div>
 
           <div className="mt-8 flex items-center gap-4">
@@ -112,7 +118,7 @@ export default function ProductDetail() {
             <div className="flex items-center border border-ink/25">
               <button className="h-10 w-10 text-lg disabled:opacity-30" disabled={qty <= 1} onClick={() => setQty((q) => q - 1)} aria-label="Decrease quantity">−</button>
               <span className="w-10 text-center text-sm" aria-live="polite">{qty}</span>
-              <button className="h-10 w-10 text-lg disabled:opacity-30" disabled={!!sel && qty >= sel.stock} onClick={() => setQty((q) => q + 1)} aria-label="Increase quantity">+</button>
+              <button className="h-10 w-10 text-lg disabled:opacity-30" disabled={!!size && qty >= selectedStock} onClick={() => setQty((q) => q + 1)} aria-label="Increase quantity">+</button>
             </div>
           </div>
 

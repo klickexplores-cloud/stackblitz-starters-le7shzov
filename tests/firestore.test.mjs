@@ -6,7 +6,7 @@ import { SubscriberWriter } from '../newsletter/firebase.mjs';
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
   collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, getDocs, getFirestore,
-  onSnapshot, query, setDoc, setLogLevel, updateDoc, where,
+  onSnapshot, query, serverTimestamp, setDoc, setLogLevel, updateDoc, where, writeBatch,
 } from 'firebase/firestore';
 import { createServer } from 'vite';
 
@@ -73,7 +73,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
   });
 
   await t.test('all storefront queries return only published data and only admins write', async () => {
-    const paths = ['site_settings', 'categories', 'products', 'homepage_sections', 'media', 'pages'];
+    const paths = ['site_settings', 'categories', 'homepage_sections', 'media', 'pages'];
     for (const path of paths) {
       const publishedId = path === 'site_settings' ? 'main' : 'visible-fixture';
       const published = doc(admin, path, publishedId);
@@ -211,7 +211,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       await denied(findLegacyContent(customer));
       const audited = await findLegacyContent(admin);
       assert.deepEqual(new Set(audited.map(({ ref }) => ref.path)), new Set(ours.keys()));
-      const choices = audited.map((record) => ({ record, status: record.ref.path === 'pages/about' ? 'draft' : 'published' }));
+      const choices = audited.map((record) => ({ record, status: ['pages/about', 'products/ex-burgundy-2pc'].includes(record.ref.path) ? 'draft' : 'published' }));
       const [first] = choices;
       await assert.rejects(migrateLegacyContent(customer, choices), { code: 'invalid-argument' });
       await fixture(first.record.ref.path, fieldsOf({ ...ours.get(first.record.ref.path), note: 'edit after audit' }));
@@ -430,4 +430,122 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     }
   });
 
+  await t.test('product drafts, legacy archives, image order, lifecycle and stock adjustments are isolated and atomic', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null } });
+    try {
+      const { commitProduct, loadProduct, loadStockHistory, ProductConflict } = await server.ssrLoadModule('/src/services/products.ts');
+      const published = (db, id) => doc(db, 'products', id);
+      const id = 'product-admin-test';
+      const legacy = { status: 'draft', internalCost: 'Private cost', slug: 'product-legacy' };
+      await setDoc(published(admin, id), legacy);
+      await setDoc(doc(admin, 'categories/product-category'), { status: 'published', name: 'Test category' });
+      await setDoc(doc(admin, 'media/product-front'), { status: 'published', url: 'https://example.test/front.jpg' });
+      await setDoc(doc(admin, 'media/product-rear'), { status: 'published', url: 'https://example.test/rear.jpg' });
+      await setDoc(doc(admin, 'media/product-private'), { status: 'draft', url: 'https://example.test/private.jpg' });
+      const initial = await loadProduct(admin, id);
+      const fields = {
+        name: 'Editor product', slug: legacy.slug, description: 'Jacket', categoryId: 'product-category', price: 60,
+        salePrice: 50, imageIds: ['product-rear', 'product-front'], sizes: [{ label: 'M', stock: 5 }],
+        colours: [{ name: 'Black', hex: '#000000' }, { name: 'White', hex: '#ffffff' }],
+        variantStock: [{ size: 'M', colour: 'Black', stock: 5 }], specs: [{ label: 'Care', value: 'Dry clean' }],
+      };
+      await denied(getDoc(published(guest, id)));
+      await denied(getDocs(collection(guest, 'products')));
+      await denied(setDoc(published(customer, 'unauthorized'), { ...fields, status: 'draft' }));
+      await denied(setDoc(doc(customer, 'product_drafts', id), { fields }));
+      await denied(setDoc(doc(customer, 'product_slug_claims', fields.slug), { productId: id }));
+      await denied(deleteDoc(published(admin, id)));
+      await denied(updateDoc(published(admin, id), { name: 'Overwrite draft stock' }));
+      await assert.rejects(commitProduct(admin, initial, 'save', { ...fields, sizes: [{ label: 'M', stock: -1 }] }), /whole stock counts/);
+
+      const saved = await commitProduct(admin, initial, 'save', fields, { actor: 'approved', reason: 'Opening stock' });
+      const draft = await loadProduct(admin, id, saved);
+      await denied(getDoc(doc(guest, 'product_drafts', id)));
+      await denied(getDoc(doc(guest, 'product_variant_drafts', id)));
+      await denied(setDoc(doc(customer, 'product_variant_drafts', id), { rows: [] }));
+      await denied(getDoc(doc(customer, 'product_drafts', id)));
+      assert.equal(draft.draft.data().stockReason, 'Opening stock');
+      await assert.rejects(commitProduct(admin, draft, 'publish', { ...fields, imageIds: ['product-private'] }, { actor: 'approved', reason: 'Opening stock' }), /valid published images/);
+      await assert.rejects(commitProduct(admin, draft, 'publish', fields), /reason/);
+      await denied(commitProduct(admin, draft, 'publish', fields, { actor: 'second-admin', reason: 'Forged actor' }));
+      const opening = await commitProduct(admin, draft, 'publish', fields, { actor: 'approved', reason: 'Opening stock' });
+      const live = (await getDoc(published(guest, id))).data();
+      assert.equal(live.name, fields.name);
+      assert.deepEqual(live.imageIds, fields.imageIds);
+      assert.deepEqual(live.variantStock, fields.variantStock);
+      assert.equal(live.internalCost, undefined);
+      assert.equal((await getDoc(doc(admin, 'product_legacy', id))).data().internalCost, legacy.internalCost);
+      await denied(getDoc(doc(guest, 'product_legacy', id)));
+      await denied(getDoc(doc(customer, 'product_slug_claims', fields.slug)));
+      const log = doc(admin, 'products', id, 'stock_adjustments', opening);
+      await denied(getDoc(doc(guest, log.path)));
+      await denied(getDocs(collection(customer, 'products', id, 'stock_adjustments')));
+      await denied(deleteDoc(log));
+      await denied(updateDoc(log, { reason: 'Forged' }));
+      await denied(updateDoc(published(admin, id), { sizes: [{ label: 'M', stock: 99 }] }));
+      await denied(updateDoc(published(admin, id), { internalCost: 'Leak' }));
+      await denied(setDoc(doc(admin, 'products', id, 'stock_adjustments', crypto.randomUUID()), { reason: 'Unpaired' }));
+      const { rows: history } = await loadStockHistory(admin, id);
+      assert.equal(history[0].actor, 'approved');
+      assert.equal(history[0].reason, 'Opening stock');
+      assert.equal(history[0].after.sizes[0].stock, 5);
+      assert.ok(history[0].at instanceof Date);
+
+      const [current, other] = await Promise.all([loadProduct(admin, id), loadProduct(secondAdmin, id)]);
+      const adjusted = { ...current.fields, sizes: [{ label: 'M', stock: 0 }],
+        variantStock: [{ size: 'M', colour: 'Black', stock: 0 }] };
+      await commitProduct(admin, current, 'publish', adjusted, { actor: 'approved', reason: 'Sold last units' });
+      await assert.rejects(commitProduct(secondAdmin, other, 'publish', other.fields, { actor: 'second-admin', reason: 'Stale update' }), ProductConflict);
+      assert.equal((await getDoc(published(guest, id))).data().sizes[0].stock, 0);
+      assert.equal((await loadStockHistory(admin, id)).rows.length, 2);
+
+      const unsafe = { ...adjusted, sizes: [{ label: 'M', stock: 0, privateCost: 'secret' }] };
+      const revision = crypto.randomUUID();
+      const direct = writeBatch(admin);
+      direct.set(doc(admin, 'product_drafts', id), { fields: unsafe, revision, archived: false, updatedAt: serverTimestamp() });
+      direct.set(published(admin, id), { ...unsafe, status: 'published', id });
+      await denied(direct.commit());
+
+      const latest = await loadProduct(admin, id);
+      await commitProduct(admin, latest, 'unpublish', latest.fields);
+      await denied(getDoc(published(guest, id)));
+      await commitProduct(admin, await loadProduct(admin, id), 'archive', latest.fields);
+      assert.equal((await getDoc(published(admin, id))).data().status, 'archived');
+      await commitProduct(admin, await loadProduct(admin, id), 'restore', latest.fields);
+      assert.equal((await getDoc(published(admin, id))).data().status, 'draft');
+      await commitProduct(admin, await loadProduct(admin, id), 'publish', adjusted);
+      assert.equal((await getDoc(published(guest, id))).data().slug, legacy.slug);
+      assert.equal((await loadStockHistory(admin, id)).rows.length, 2);
+      const duplicate = await loadProduct(admin, 'product-admin-duplicate');
+      await assert.rejects(commitProduct(admin, duplicate, 'publish', fields), /assigned to another product/);
+      const limit = await loadProduct(admin, 'product-limit-test');
+      const sizes = Array.from({ length: 8 }, (_, i) => ({ label: `Size ${i}`, stock: i < 4 ? 2 : 1 }));
+      const colours = Array.from({ length: 6 }, (_, i) => ({ name: `Colour ${i}`, hex: '#123456' }));
+      const specs = Array.from({ length: 4 }, (_, i) => ({ label: `Spec ${i}`, value: 'Value' }));
+      const imageIds = Array.from({ length: 6 }, (_, i) => `product-limit-image-${i}`);
+      await Promise.all(imageIds.map((id) => setDoc(doc(admin, 'media', id), { status: 'published', url: 'https://example.test/limit.jpg' })));
+      await commitProduct(admin, limit, 'publish', {
+        ...fields, slug: 'product-limit-test', imageIds, specs, sizes, colours,
+        variantStock: sizes.flatMap(({ label, stock }) => colours.slice(0, stock).map(({ name }) => ({ size: label, colour: name, stock: 1 }))),
+      }, { actor: 'approved', reason: 'Test CMS limits' });
+      assert.equal((await getDoc(published(guest, limit.id))).data().variantStock.length, 12);
+      const [limitA, limitB] = await Promise.all([loadProduct(admin, limit.id), loadProduct(secondAdmin, limit.id)]);
+      const requests = [
+        commitProduct(admin, limitA, 'publish', { ...limitA.fields, description: 'First simultaneous edit' }),
+        commitProduct(secondAdmin, limitB, 'publish', { ...limitB.fields, description: 'Second simultaneous edit' }),
+      ];
+      const results = await Promise.allSettled(requests);
+      assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1, results.map((result) => String(result.reason)).join(' | '));
+      assert.ok(results.find(({ status }) => status === 'rejected').reason instanceof ProductConflict);
+      const latestLimit = await loadProduct(admin, limit.id);
+      const changedSizes = latestLimit.fields.sizes.map((row, i) => i === 0 ? { ...row, stock: row.stock + 1 } : row);
+      const changedVariants = latestLimit.fields.variantStock.map((row, i) => i === 0 ? { ...row, stock: row.stock + 1 } : row);
+      await commitProduct(admin, latestLimit, 'publish', { ...latestLimit.fields, sizes: changedSizes, variantStock: changedVariants },
+        { actor: 'approved', reason: 'Restock a fully populated product' });
+      assert.equal((await getDoc(published(guest, limit.id))).data().sizes[0].stock, 3);
+
+    } finally {
+      await server.close();
+    }
+  });
 });
