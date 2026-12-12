@@ -1,3 +1,5 @@
+import type { InfoBlock } from '../lib/infoContent';
+
 export type Status = 'draft' | 'published';
 
 export interface Media {
@@ -76,7 +78,7 @@ export interface HomepageSection {
   config: Record<string, any>;
 }
 
-export interface InfoPage { id: string; slug: string; title: string; body: string; status: Status }
+export interface InfoPage { id: string; slug: string; title: string; body: string; status: Status; blocks?: InfoBlock[] | string; aliases?: string[] }
 
 export interface ContentState {
   settings: SiteSettings;

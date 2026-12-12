@@ -1,22 +1,22 @@
-import { useParams } from 'react-router-dom';
+import { Navigate, useParams } from 'react-router-dom';
 import { useContent } from '../context/ContentContext';
 import { useSeo } from '../hooks/useSeo';
 import { Empty } from '../components/common/ui';
+import InfoContent from '../components/common/InfoContent';
+import { NotFound } from './Misc';
+import { findPublishedPage, slugPattern } from '../lib/infoContent';
 
-/** Renders CMS-managed pages (About, FAQ, policies). Body is plain text → paragraphs; never raw HTML. */
 export default function InfoPage({ slug: fixed }: { slug?: string }) {
-  const params = useParams();
-  const slug = fixed ?? params.slug;
+  const { slug: parameter } = useParams();
+  const slug = fixed ?? parameter;
   const { pages } = useContent();
-  const page = pages.find((p) => p.slug === slug);
+  const page = findPublishedPage(pages, slug);
   useSeo({ title: page?.title });
-  if (!page) return <Empty title="Page not found" />;
+  if (!page) return fixed ? <Empty title="Page not found" /> : <NotFound />;
+  if (page.slug !== slug && slugPattern.test(page.slug)) return <Navigate to={`/${page.slug}`} replace />;
   return (
     <article className="container-x max-w-3xl py-12 md:py-20 page-enter">
-      <h1 className="text-5xl md:text-6xl">{page.title}</h1>
-      <div className="mt-8 space-y-5 text-[15px] leading-relaxed text-ink/80">
-        {page.body.split(/\n{2,}/).map((para, i) => <p key={i}>{para}</p>)}
-      </div>
+      <InfoContent title={page.title} body={page.body} blocks={page.blocks} />
     </article>
   );
 }

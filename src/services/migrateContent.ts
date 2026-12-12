@@ -2,6 +2,7 @@ import {
   collection, getDocsFromServer, runTransaction, snapshotEqual,
   type DocumentData, type Firestore, type QueryDocumentSnapshot,
 } from 'firebase/firestore';
+import { canMigratePageStatus } from './infoPages';
 import type { Status } from '../types';
 
 const storefrontCollections = ['site_settings', 'categories', 'products', 'homepage_sections', 'media', 'pages'];
@@ -26,6 +27,10 @@ export async function migrateLegacyContent(database: Firestore, choices: Migrati
     choices.forEach(({ record, status }, index) => {
       const snapshot = current[index];
       if (!snapshot.exists() || Object.hasOwn(snapshot.data(), 'status') || !snapshotEqual(record, snapshot)) {
+        skipped.push(record.ref.path);
+        return;
+      }
+      if (status === 'published' && record.ref.parent.id === 'pages' && !canMigratePageStatus(record.id, snapshot.data())) {
         skipped.push(record.ref.path);
         return;
       }

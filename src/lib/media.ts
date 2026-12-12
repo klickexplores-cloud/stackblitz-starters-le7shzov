@@ -1,19 +1,44 @@
+import { demoState } from '../data/demoSeed';
 import type { Media } from '../types';
 
-/**
- * Builds a delivery URL for a media record.
- * - Cloudinary URLs get f_auto,q_auto and a width so each context loads a right-sized image.
- * - `version` is appended so a replaced image is never served from a stale cache.
- */
-export function mediaSrc(m: Media | undefined, width?: number): string | undefined {
-  if (!m) return undefined;
-  let url = m.url;
-  if (url.startsWith('data:')) return url;
-  if (url.includes('res.cloudinary.com') && url.includes('/upload/') && !/\/upload\/[^/]*(f_auto|q_auto)/.test(url)) {
-    const t = ['f_auto', 'q_auto', width ? `w_${width}` : null, width ? 'c_limit' : null].filter(Boolean).join(',');
-    url = url.replace('/upload/', `/upload/${t}/`);
+const unsafeCharacters = /[\s\u0000-\u001f\u007f\\]/;
+
+export function httpsMediaUrl(value: unknown): URL | undefined {
+  if (typeof value !== 'string' || !/^https:\/\/[^/?#]/i.test(value) || unsafeCharacters.test(value)) return;
+  try {
+    const url = new URL(value);
+    if (url.hostname && !url.username && !url.password) return url;
+  } catch {
+    return undefined;
   }
-  return url + (url.includes('?') ? '&' : '?') + `v=${m.version}`;
+}
+
+const starterImages = new Set(Object.values(demoState.media).map((item) => item.url).filter((url) => url.startsWith('data:')));
+
+/** Resolves CMS images while preserving the bundled demo and starter artwork. */
+export function mediaSrc(media: Media | undefined, width?: number): string | undefined {
+  if (!media) return;
+  const source = media.url;
+  if (typeof source !== 'string') return;
+  if (starterImages.has(source)) return source;
+
+  const remote = httpsMediaUrl(source);
+  const local = source.startsWith('/') && !source.startsWith('//') && !unsafeCharacters.test(source);
+  if (!remote && !local) return;
+
+  let delivered = source;
+  if (remote?.hostname === 'res.cloudinary.com' && remote.pathname.includes('/upload/')
+    && !/\/upload\/[^/]*(f_auto|q_auto)/.test(remote.pathname)) {
+    const transform = width ? `f_auto,q_auto,w_${width},c_limit` : 'f_auto,q_auto';
+    remote.pathname = remote.pathname.replace('/upload/', `/upload/${transform}/`);
+    delivered = remote.href;
+  }
+
+  if (typeof media.version !== 'number' || !Number.isFinite(media.version)) return delivered;
+  const hash = delivered.indexOf('#');
+  const path = hash < 0 ? delivered : delivered.slice(0, hash);
+  const fragment = hash < 0 ? '' : delivered.slice(hash);
+  return `${path}${path.includes('?') ? '&' : '?'}v=${media.version}${fragment}`;
 }
 
 export const FALLBACK_IMG =

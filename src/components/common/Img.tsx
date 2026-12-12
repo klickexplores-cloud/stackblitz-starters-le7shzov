@@ -18,16 +18,18 @@ interface Props {
  */
 export default function Img({ mediaId, width = 900, className = '', eager, sizes, style }: Props) {
   const { img, alt } = useContent();
-  const [failed, setFailed] = useState(false);
-  const src = failed ? FALLBACK_IMG : img(mediaId, width) ?? FALLBACK_IMG;
+  const [failedSource, setFailedSource] = useState<string>();
+  const source = img(mediaId, width);
+  const src = source && source !== failedSource ? source : FALLBACK_IMG;
+  const altText = alt(mediaId);
   return (
     <img
       src={src}
-      alt={alt(mediaId)}
+      alt={typeof altText === 'string' ? altText : ''}
       loading={eager ? 'eager' : 'lazy'}
       decoding="async"
       sizes={sizes}
-      onError={() => setFailed(true)}
+      onError={() => { if (source === src) setFailedSource(source); }}
       style={style}
       draggable={false}
       className={className}
