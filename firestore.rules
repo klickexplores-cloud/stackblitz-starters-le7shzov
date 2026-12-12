@@ -1,0 +1,56 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdministrator() {
+      return request.auth != null && hasAdministratorRole(request.auth.uid);
+    }
+
+    function hasAdministratorRole(uid) {
+      let rolePath = /databases/$(database)/documents/administrators/$(uid);
+      return exists(rolePath) && get(rolePath).data.get('role', false) == true;
+    }
+
+    function isStorefrontCollection(collectionName) {
+      return collectionName in ['site_settings', 'categories', 'products', 'homepage_sections', 'media', 'pages'];
+    }
+
+    function validSubscription(emailId) {
+      let data = request.resource.data;
+      return data.keys().hasAll(['email', 'source'])
+        && data.keys().hasOnly(['email', 'source'])
+        && data.source == 'website'
+        && data.email is string
+        && data.email == emailId
+        && data.email.size() <= 254
+        && data.email.split('@')[0].size() <= 64
+        && data.email.matches("^[a-z0-9!#$%&'*+=?^_`{|}~-]+([.][a-z0-9!#$%&'*+=?^_`{|}~-]+)*@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*[.][a-z]{2,63}$");
+    }
+
+    match /{collectionName}/{documentId} {
+      allow read: if isStorefrontCollection(collectionName) && resource.data.status == 'published';
+      allow read: if isStorefrontCollection(collectionName) && isAdministrator();
+      allow create, update: if isStorefrontCollection(collectionName)
+        && isAdministrator()
+        && request.resource.data.status in ['draft', 'published'];
+      allow delete: if isStorefrontCollection(collectionName) && isAdministrator();
+    }
+
+    match /administrators/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+    }
+
+    function isNewsletterWriter() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/newsletter_writers/$(request.auth.uid)).data.get('enabled', false) == true;
+    }
+
+    match /subscribers/{emailId} {
+      allow create: if isNewsletterWriter() && validSubscription(emailId);
+    }
+
+    // Subscriber reads, customer and order documents, and unlisted paths are denied to clients.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

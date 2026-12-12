@@ -12,4 +12,3 @@ export const inStock = (p: Product) => totalStock(p) > 0;
 
 /** Strips tags/control chars from text before it is put into URLs or messages. */
 export const sanitize = (s: string) => s.replace(/<[^>]*>/g, '').replace(/[\u0000-\u001f]/g, '').trim();
-export const isEmail = (s: string) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
