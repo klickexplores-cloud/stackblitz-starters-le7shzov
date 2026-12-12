@@ -8,13 +8,18 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
-    "test": "node --test tests/starter.test.mjs tests/newsletter.test.mjs",
+    "test": "node --test tests/starter.test.mjs tests/newsletter.test.mjs tests/info-content.test.mjs",
     "test:firebase": "node --test tests/firestore.test.mjs"
   },
   "dependencies": {
     "@fontsource/cormorant-garamond": "^5.3.0",
     "@fontsource/inter": "^5.3.0",
+    "@tiptap/core": "^3.35.2",
+    "@tiptap/extension-text-align": "^3.35.2",
+    "@tiptap/react": "^3.35.2",
+    "@tiptap/starter-kit": "^3.35.2",
     "firebase": "^13.5.0",
+    "lucide-react": "^1.91.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.7"

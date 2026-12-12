@@ -1,0 +1,25 @@
+.cms-rich-content > * + * {
+  margin-top: .7em;
+}
+
+.cms-rich-content h2,
+.cms-rich-content h3,
+.cms-rich-content h4 {
+  font-family: "Cormorant Garamond", Georgia, serif;
+  line-height: 1.2;
+}
+
+.cms-rich-content h2 { font-size: 1.75rem; }
+.cms-rich-content h3 { font-size: 1.5rem; }
+.cms-rich-content h4 { font-size: 1.25rem; }
+
+.cms-rich-content ul,
+.cms-rich-content ol {
+  padding-left: 1.5rem;
+}
+
+.cms-rich-content ul { list-style: disc; }
+.cms-rich-content ol { list-style: decimal; }
+.cms-rich-content a { color: rgb(var(--c-burgundy)); text-decoration: underline; }
+.cms-rich-content:focus-visible { outline: 2px solid rgb(var(--c-burgundy)); outline-offset: -2px; }
+.cms-mobile-preview h1 { font-size: 3rem; line-height: 1; }

@@ -6,7 +6,7 @@ import { SubscriberWriter } from '../newsletter/firebase.mjs';
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
   collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, getDocs, getFirestore,
-  query, setDoc, setLogLevel, updateDoc, where,
+  onSnapshot, query, setDoc, setLogLevel, updateDoc, where,
 } from 'firebase/firestore';
 import { createServer } from 'vite';
 
@@ -229,6 +229,81 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
         updated: [], skipped: [removedPath],
       });
       assert.equal((await getDoc(doc(admin, removedPath))).exists(), false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test('visual page editor keeps drafts private and publishes without overwriting stale work', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null } });
+    try {
+      const { listInformationPages, loadPageWorkspace, commitPage } = await server.ssrLoadModule('/src/services/infoPages.ts');
+      const { legacyPageBlocks } = await server.ssrLoadModule('/src/lib/infoContent.ts');
+
+      const id = 'cms-fixture';
+      const original = { title: 'Existing page', slug: 'cms-original', status: 'published', body: 'Original public paragraph.', earlierField: 'keep this' };
+      await setDoc(doc(admin, 'pages', id), original);
+      const originalWorkspace = await loadPageWorkspace(admin, id);
+      const changed = {
+        title: 'Updated page', slug: 'cms-updated',
+        blocks: [
+          ...legacyPageBlocks('Private updated paragraph.'),
+          { id: 'image-2', type: 'image', mediaId: 'cms-hero', caption: 'New photograph', align: 'center' },
+        ],
+      };
+
+      await denied(listInformationPages(guest));
+      await denied(loadPageWorkspace(customer, id));
+      await commitPage(admin, originalWorkspace, 'save', changed);
+      await denied(getDoc(doc(guest, 'page_drafts', id)));
+      await denied(setDoc(doc(customer, 'page_drafts', id), changed));
+      await denied(setDoc(doc(customer, 'page_slug_claims', changed.slug), { pageId: id }));
+      assert.deepEqual((await getDoc(doc(guest, 'pages', id))).data(), original);
+      await assert.rejects(commitPage(admin, originalWorkspace, 'save', changed), /changed after/);
+
+      const saved = await loadPageWorkspace(admin, id);
+      assert.equal(saved.fields.slug, changed.slug);
+      await assert.rejects(commitPage(admin, saved, 'publish', changed), /published media library/);
+      await setDoc(doc(admin, 'media/cms-hero'), { status: 'published', url: 'https://cdn.example.test/photo.png' });
+      function observedTitle(title, action) {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => { stop(); reject(new Error('No publication change reached the storefront listener')); }, 5000);
+          function done(callback, value) {
+            clearTimeout(timer);
+            stop();
+            callback(value);
+          }
+          const stop = onSnapshot(query(collection(guest, 'pages'), where('status', '==', 'published')), (snapshot) => {
+            const version = snapshot.docs.find((page) => page.id === id)?.data().title;
+            if (!snapshot.metadata.fromCache && version === title) done(resolve);
+          }, (error) => done(reject, error));
+          void action().catch((error) => done(reject, error));
+        });
+      }
+      await observedTitle(changed.title, () => commitPage(admin, saved, 'publish', changed));
+      const live = (await getDoc(doc(guest, 'pages', id))).data();
+      assert.equal(live.title, changed.title);
+      assert.equal(live.slug, changed.slug);
+      assert.equal(live.earlierField, original.earlierField);
+      assert.deepEqual(live.aliases, [original.slug]);
+      assert.equal(JSON.parse(live.blocks)[1].mediaId, 'cms-hero');
+      await denied(getDoc(doc(guest, 'page_slug_claims', original.slug)));
+      assert.equal((await getDoc(doc(admin, 'page_slug_claims', original.slug))).data().pageId, id);
+      await denied(getDoc(doc(guest, 'page_drafts', id)));
+
+      const other = await loadPageWorkspace(admin, 'other-info-fixture');
+      await assert.rejects(commitPage(admin, other, 'publish', { ...changed, slug: original.slug }), /already assigned/);
+      const current = await loadPageWorkspace(admin, id);
+      await observedTitle(undefined, () => commitPage(admin, current, 'unpublish', changed));
+      await denied(getDoc(doc(guest, 'pages', id)));
+      assert.equal((await loadPageWorkspace(admin, id)).fields.title, changed.title);
+
+      const both = await Promise.all(['race-a', 'race-b'].map((key) => loadPageWorkspace(admin, key)));
+      const attempts = await Promise.allSettled(both.map((workspace) => commitPage(admin, workspace, 'publish', {
+        title: 'Same URL', slug: 'cms-test-concurrent-slug', blocks: legacyPageBlocks('Test body.'),
+      })));
+      assert.equal(attempts.filter((attempt) => attempt.status === 'fulfilled').length, 1);
+      assert.match(attempts.find((attempt) => attempt.status === 'rejected').reason.message, /already assigned/);
     } finally {
       await server.close();
     }

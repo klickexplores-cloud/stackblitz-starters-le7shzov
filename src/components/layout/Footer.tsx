@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { useContent } from '../../context/ContentContext';
 import { waLink } from '../../lib/whatsapp';
 import Logo from './Logo';
+import { findPublishedPage } from '../../lib/infoContent';
 
 const col = 'text-[12px] uppercase tracking-[0.12em] hover:text-gold transition-colors';
 
@@ -38,7 +39,7 @@ export default function Footer() {
           <ul className="space-y-3">
             <li><Link className={col} to="/contact">Contact us</Link></li>
             {reads.pages === 'success' && helpPages
-              .filter(([slug]) => pages.some((page) => page.slug === slug && page.status === 'published'))
+              .filter(([slug]) => findPublishedPage(pages, slug))
               .map(([slug, title]) => <li key={slug}><Link className={col} to={`/${slug}`}>{title}</Link></li>)}
           </ul>
         </div>

@@ -35,6 +35,17 @@ service cloud.firestore {
       allow delete: if isStorefrontCollection(collectionName) && isAdministrator();
     }
 
+    match /page_drafts/{pageId} {
+      allow read, create, update: if isAdministrator();
+    }
+
+    match /page_slug_claims/{slug} {
+      allow get: if isAdministrator();
+      allow create: if isAdministrator()
+        && request.resource.data.keys().hasOnly(['pageId'])
+        && request.resource.data.pageId is string;
+    }
+
     match /administrators/{uid} {
       allow get: if request.auth != null && request.auth.uid == uid;
     }
