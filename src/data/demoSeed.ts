@@ -1,7 +1,5 @@
 /**
- * DEMO SEED — used ONLY when Firebase env vars are missing (local review / first run).
- * Once Firebase is configured the storefront reads exclusively from Firestore, and the CMS (Phase 4)
- * owns all of this content. Nothing in components references these records directly.
+ * Sample content for Demo Mode and the administrator-controlled Firestore starter import.
  */
 import type { Category, ContentState, HomepageSection, Media, Product } from '../types';
 import { editorialShot, productShot, wideShot } from './placeholders';
@@ -115,7 +113,6 @@ const sections: HomepageSection[] = [
 ];
 
 export const demoState: ContentState = {
-  ready: true,
   settings: {
     brandName: 'Klick Executive Collection',
     tagline: 'Premium menswear',

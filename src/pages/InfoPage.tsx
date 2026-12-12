@@ -7,10 +7,9 @@ import { Empty } from '../components/common/ui';
 export default function InfoPage({ slug: fixed }: { slug?: string }) {
   const params = useParams();
   const slug = fixed ?? params.slug;
-  const { pages, ready } = useContent();
+  const { pages } = useContent();
   const page = pages.find((p) => p.slug === slug);
   useSeo({ title: page?.title });
-  if (!ready) return <div className="container-x py-20"><div className="skeleton h-10 w-1/3" /></div>;
   if (!page) return <Empty title="Page not found" />;
   return (
     <article className="container-x max-w-3xl py-12 md:py-20 page-enter">

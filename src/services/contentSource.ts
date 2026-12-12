@@ -1,66 +1,87 @@
-import { collection, doc, onSnapshot, query, where, type DocumentData, type Unsubscribe } from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '../lib/firebase';
+import {
+  collection, disableNetwork, enableNetwork, onSnapshot, query, where,
+  type DocumentData, type FirestoreError, type Query, type QuerySnapshot, type SnapshotMetadata, type Unsubscribe,
+} from 'firebase/firestore';
+import { db, firebaseRequested } from '../lib/firebase';
 import { demoState } from '../data/demoSeed';
 import { defaultSettings } from '../data/defaultSettings';
 import type { Category, ContentState, HomepageSection, InfoPage, Media, Product, SiteSettings } from '../types';
 
-export type ContentPatch = Partial<ContentState>;
-export interface ContentSource {
-  mode: 'firestore' | 'demo';
-  /** Calls onChange whenever any source data changes. Returns an unsubscribe function. */
-  subscribe(onChange: (patch: ContentPatch) => void): () => void;
+export const contentKeys = ['settings', 'categories', 'products', 'sections', 'media', 'pages'] as const;
+export type ContentKey = typeof contentKeys[number];
+export type ReadStatus = 'loading' | 'success' | 'error';
+export type ReadStates = Record<ContentKey, ReadStatus>;
+
+export function readStates(status: ReadStatus): ReadStates {
+  return { settings: status, categories: status, products: status, sections: status, media: status, pages: status };
 }
 
-const withId = <T,>(d: { id: string; data(): DocumentData }) => ({ ...(d.data() as object), id: d.id }) as T;
+export const contentMode = firebaseRequested ? 'firestore' : 'demo';
+const withId = <T,>(d: { id: string; data(): DocumentData }) => ({ ...d.data(), id: d.id }) as T;
+const readTimeoutMs = 12_000;
 
-/**
- * Real-time Firestore source. Every admin change (product, price, image, banner, setting)
- * arrives here via onSnapshot and re-renders the storefront with no redeploy.
- * Public reads only ever request `published` content; Firestore rules enforce the same server-side.
- */
-const firestoreSource: ContentSource = {
-  mode: 'firestore',
-  subscribe(onChange) {
-    const d = db!;
-    const subs: Unsubscribe[] = [];
-    const loaded = new Set<string>();
-    const KEYS = ['settings', 'categories', 'products', 'sections', 'media', 'pages'];
-    const mark = (k: string, patch: ContentPatch) => {
-      loaded.add(k);
-      onChange({ ...patch, ready: loaded.size >= KEYS.length });
-    };
-    const fail = (k: string) => (e: Error) => {
-      console.error(`[content] ${k} listener failed:`, e);
-      mark(k, {}); // never leave the UI stuck on a loading state
-    };
+export async function reconnectContent() {
+  if (!db) return;
+  await disableNetwork(db);
+  await enableNetwork(db);
+}
 
-    subs.push(onSnapshot(doc(d, 'site_settings', 'main'),
-      (s) => mark('settings', s.exists() ? { settings: { ...defaultSettings, ...(s.data() as Partial<SiteSettings>) } } : {}), fail('settings')));
-    subs.push(onSnapshot(collection(d, 'categories'),
-      (s) => mark('categories', { categories: s.docs.map((x) => withId<Category>(x)).sort((a, b) => a.order - b.order) }), fail('categories')));
-    subs.push(onSnapshot(query(collection(d, 'products'), where('status', '==', 'published')),
-      (s) => mark('products', { products: s.docs.map((x) => withId<Product>(x)) }), fail('products')));
-    subs.push(onSnapshot(query(collection(d, 'homepage_sections'), where('status', '==', 'published')),
-      (s) => mark('sections', { sections: s.docs.map((x) => withId<HomepageSection>(x)).sort((a, b) => a.order - b.order) }), fail('sections')));
-    subs.push(onSnapshot(collection(d, 'media'), (s) => {
-      const media: Record<string, Media> = {};
-      s.docs.forEach((x) => { media[x.id] = withId<Media>(x); });
-      mark('media', { media });
-    }, fail('media')));
-    subs.push(onSnapshot(query(collection(d, 'pages'), where('status', '==', 'published')),
-      (s) => mark('pages', { pages: s.docs.map((x) => withId<InfoPage>(x)) }), fail('pages')));
-
-    return () => subs.forEach((u) => u());
-  },
-};
-
-/** Demo source: one-shot, in-memory. Only used when Firebase env vars are absent. */
-const demoSource: ContentSource = {
-  mode: 'demo',
-  subscribe(onChange) {
-    onChange(demoState);
+export function subscribeToContent(update: (key: ContentKey, state: ReadStatus, patch?: Partial<ContentState>) => void): Unsubscribe {
+  const database = db;
+  if (!database) {
+    for (const key of contentKeys) {
+      update(key, firebaseRequested ? 'error' : 'success', firebaseRequested ? undefined : { [key]: demoState[key] });
+    }
     return () => {};
-  },
-};
+  }
 
-export const contentSource: ContentSource = isFirebaseConfigured ? firestoreSource : demoSource;
+  const cleanups: Unsubscribe[] = [];
+  function watch<S extends { metadata: SnapshotMetadata }>(
+    key: ContentKey,
+    listen: (next: (snapshot: S) => void, fail: (error: FirestoreError) => void) => Unsubscribe,
+    convert: (snapshot: S) => Partial<ContentState>,
+  ) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function waitForServer() {
+      if (timer !== undefined) return;
+      update(key, 'loading');
+      timer = setTimeout(() => update(key, 'error'), readTimeoutMs);
+    }
+    function clearWait() {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+
+    waitForServer();
+    const unsubscribe = listen((snapshot) => {
+      if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
+        waitForServer();
+        return;
+      }
+      clearWait();
+      update(key, 'success', convert(snapshot));
+    }, (error) => {
+      clearWait();
+      console.error(`Firestore storefront read failed for ${key}: ${error.code}`);
+      update(key, 'error');
+    });
+    cleanups.push(() => { clearWait(); unsubscribe(); });
+  }
+
+  function watchCollection<T>(key: ContentKey, source: Query, convert: (records: T[]) => Partial<ContentState>) {
+    watch<QuerySnapshot>(key, (next, fail) => onSnapshot(source, { includeMetadataChanges: true }, next, fail),
+      (snapshot) => convert(snapshot.docs.map(withId<T>)));
+  }
+
+  const published = (path: string) => query(collection(database, path), where('status', '==', 'published'));
+  // A filtered collection read returns an empty result when main is missing or a draft.
+  watchCollection<Partial<SiteSettings> & { id: string }>('settings', published('site_settings'), (records) => ({
+    settings: { ...defaultSettings, ...records.find((record) => record.id === 'main') },
+  }));
+  watchCollection<Category>('categories', published('categories'), (categories) => ({ categories: categories.sort((a, b) => a.order - b.order) }));
+  watchCollection<Product>('products', published('products'), (products) => ({ products }));
+  watchCollection<HomepageSection>('sections', published('homepage_sections'), (sections) => ({ sections: sections.sort((a, b) => a.order - b.order) }));
+  watchCollection<Media>('media', published('media'), (media) => ({ media: Object.fromEntries(media.map((item) => [item.id, item])) }));
+  watchCollection<InfoPage>('pages', published('pages'), (pages) => ({ pages }));
+  return () => cleanups.forEach((cleanup) => cleanup());
+}

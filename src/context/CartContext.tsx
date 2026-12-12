@@ -25,7 +25,7 @@ const load = (): CartLine[] => {
 };
 
 export function CartProvider({ children }: { children: ReactNode }) {
-  const { products, ready } = useContent();
+  const { products, reads } = useContent();
   const [raw, setRaw] = useState<CartLine[]>(load);
 
   useEffect(() => { try { localStorage.setItem(KEY, JSON.stringify(raw)); } catch { /* storage unavailable */ } }, [raw]);
@@ -44,9 +44,9 @@ export function CartProvider({ children }: { children: ReactNode }) {
   }, [raw, products]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (reads.products !== 'success') return;
     setRaw((r) => (r.some((l) => !products.find((p) => p.id === l.productId)) ? r.filter((l) => products.find((p) => p.id === l.productId)) : r));
-  }, [ready, products]);
+  }, [reads.products, products]);
 
   const add = useCallback((p: Product, size: string, colour: string, qty: number) => {
     const key = `${p.id}|${size}|${colour}`;

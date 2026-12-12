@@ -5,13 +5,13 @@ import { useCart } from '../context/CartContext';
 import { useSeo } from '../hooks/useSeo';
 import { discountPct, effectivePrice, inStock, isOnSale, money } from '../lib/format';
 import { waLink } from '../lib/whatsapp';
-import { Empty, GridSkeleton, Icon } from '../components/common/ui';
+import { Empty, Icon } from '../components/common/ui';
 import Gallery from '../components/product/Gallery';
 import ProductGrid from '../components/product/ProductGrid';
 
 export default function ProductDetail() {
   const { slug } = useParams();
-  const { products, categories, settings, ready, img } = useContent();
+  const { products, categories, settings, img } = useContent();
   const { add } = useCart();
   const nav = useNavigate();
   const p = products.find((x) => x.slug === slug);
@@ -47,7 +47,6 @@ export default function ProductDetail() {
     return () => { s.remove(); };
   }, [p, img]);
 
-  if (!ready) return <div className="container-x py-12"><GridSkeleton n={4} /></div>;
   if (!p) return <Empty title="Product not found" text="It may have been unpublished or moved." action={<Link className="btn-pill" to="/shop">Back to shop</Link>} />;
 
   const sel = p.sizes.find((s) => s.label === size);

@@ -1,7 +1,6 @@
 # Klick Executive Collection — Setup
 
-Status: **Phase 2 complete** (storefront). Phases 3–6 (Firebase wiring, Admin CMS, checkout/payments, deploy) are next.
-Until Firebase is configured the site runs in **demo mode** with sample data and placeholder images (a banner says so).
+The storefront supports Demo Mode and live Firestore reads. Firebase Phase 1 adds administrator sign-in, a starter content importer and Firestore rules for manual review.
 
 ## Run locally
 ```bash
@@ -20,9 +19,57 @@ npm run build            # production build → dist/
 | Cloudflare Workers | payment verification + webhook (server-side) | Free |
 
 ### 1. Firebase
-1. console.firebase.google.com → **Add project** → Build → **Firestore Database** (production mode) and **Authentication → Email/Password**.
-2. Project settings → **Your apps → Web app** → copy the config into the six `VITE_FIREBASE_*` variables in `.env`.
-3. Do **not** enable Firebase Storage — images use Cloudinary, so you stay on Spark.
+
+#### Configure the Codex Cloud checkout
+
+1. Open Firebase Console and select **klick-executive-collection**. In **Project settings → General → Your apps**, select the existing Web app or register one. Open **SDK setup and configuration → Config**.
+2. In the Codex Cloud terminal, open this repository and run `cp -n .env.example .env.local`. Edit `.env.local` in the Cloud workspace. Vite also accepts the same names as process environment variables if they are supplied through the Cloud environment settings. Use session settings for the current machine and the reusable environment configuration only if future checkouts need the same variables.
+3. Copy the fields into the matching variables.
+
+   | Variable | Firebase Web SDK field | Phase 1 |
+   | --- | --- | --- |
+   | `VITE_FIREBASE_API_KEY` | `apiKey` | Required |
+   | `VITE_FIREBASE_AUTH_DOMAIN` | `authDomain` | Required |
+   | `VITE_FIREBASE_PROJECT_ID` | `projectId` | Required. Use `klick-executive-collection` for that project. |
+   | `VITE_FIREBASE_APP_ID` | `appId` | Required |
+   | `VITE_FIREBASE_STORAGE_BUCKET` | `storageBucket` | Optional |
+   | `VITE_FIREBASE_MESSAGING_SENDER_ID` | `messagingSenderId` | Optional |
+
+4. Keep `.env.local` out of version control. All `VITE_` variables are included in client builds, so keep admin passwords, service-account credentials and provider secrets outside them. Firebase Storage is unnecessary for Phase 1.
+5. In **Authentication → Sign-in method**, confirm **Email/Password** is enabled. Under **Users**, look up the existing administrator’s UID. In Firestore, verify `administrators/<UID>` has a field named `role` of type Boolean with value `true`. Manage role documents with a privileged Firebase Console account.
+6. For a restricted Codex Cloud browser, check that the environment allows `firestore.googleapis.com`, `identitytoolkit.googleapis.com`, `securetoken.googleapis.com` and the SDK’s Auth domain. Add the private preview hostname under **Authentication → Settings → Authorized domains** if your verification flow requires it. Restart Vite after configuring variables. Run `npm run dev -- --host 0.0.0.0` when using a configured private Cloud preview. For a local browser, `npm run dev` starts the app at [http://localhost:5173](http://localhost:5173). The sign-in route is [http://localhost:5173/admin/login](http://localhost:5173/admin/login), or `/admin/login` on the private preview origin.
+
+#### Review and publish rules manually
+
+1. Review [firestore.rules](../firestore.rules) and save a copy of the currently published rules from **Firestore Database → Rules**. Review the proposed file against any other application using this Firebase project. The Phase 1 rules deny client access to orders, customer records, subscriber lists and unlisted paths.
+2. On a staging project or the local emulator, confirm that storefront data has an explicit `status` of `published` or `draft`. Public reads filter by status in all six storefront collections, including `categories`, `media` and `site_settings`. In an existing database, have a privileged operator classify legacy records without a status. Mark only reviewed public records `published`. Review references from public content to media, particularly media shared with drafts. Keep private fields and assets out of public records.
+3. For your approved target project, open **Firestore Database → Rules**, paste the complete file and review the project name and changes. Select **Publish** only when ready. This is a rules-only Console action. The local tests and application never publish rules.
+4. Sign in once with the administrator and verify the role is accepted. Open the storefront in a separate signed-out browser. After loading, only published records should appear. Check that empty lists, read failures and retries behave as described below.
+
+#### Initialize the homepage
+
+1. Open `/admin/login` on the local app or private preview, then sign in as the UID with `role: true`.
+2. On `/admin`, select **Review proposed import**. Expand the proposed paths and verify the target project. A clean project has 119 candidate documents across settings, categories, homepage sections, media, products and information pages.
+3. Select **Create missing content**. A single Firestore transaction rechecks all paths and creates only missing documents. Existing records are kept even if someone creates them between review and import. A repeat run should report zero new documents.
+4. Open the homepage and check section order, navigation, images and brand styling. The initializer publishes the homepage structure, categories, the existing About introduction and labelled editorial and category placeholder artwork. It stores demo products, their images, FAQs and policy pages as drafts. Before customer access, review the imported announcement copy and delivery threshold. Set the real contact details, replace placeholder artwork and sample stock and prices, and publish your reviewed information pages and merchandise.
+5. An empty live homepage shows a labelled starter preview using existing homepage components. A failed read shows a retry message instead of an empty catalogue. Only a confirmed products snapshot can cause the app to remove cart items for products that are no longer published.
+
+#### Newsletter records
+
+The subscription form trims and lowercases addresses. The normalized address is the document ID in `subscribers`. Firestore validates the address and exact fields on creation. A repeat of the same address succeeds as an unchanged write, so the public response does not reveal membership. Client reads and deletes are denied. Use a privileged tool for subscriber management. If subscriber data from an earlier version uses random IDs, review and migrate it to the canonical IDs before accepting live signups. Keep existing metadata and use create-only writes for that migration. The initializer does not touch subscriber data. Database rules validate writes but do not rate-limit or prove ownership of an email address.
+
+#### Verify in emulators
+
+Use an installed Firebase CLI and Java supported by the CLI. From the repository root, run:
+
+```bash
+npm run typecheck
+npm test
+npm run build
+firebase emulators:exec --project demo-klick-phase1-rules --only firestore "npm run test:firebase"
+```
+
+The rules suite clears and seeds only the fixed `demo-klick-phase1-rules` namespace on loopback port 8181. For a separate browser test, run `firebase emulators:start --project demo-klick-phase1 --only firestore,auth`. Supply a development-only configuration with `VITE_FIREBASE_USE_EMULATORS=true`, `VITE_FIREBASE_PROJECT_ID=demo-klick-phase1`, `VITE_FIREBASE_AUTH_DOMAIN=demo-klick-phase1.firebaseapp.com` and arbitrary nonempty local values for `VITE_FIREBASE_API_KEY` and `VITE_FIREBASE_APP_ID`. Use ports 8181 for Firestore and 9199 for Auth. Create an Auth test user and its Boolean role document with a privileged emulator setup script or temporarily enable the Emulator UI in your local config. The emulator flag is rejected in production builds and for project IDs outside the `demo-` namespace.
 
 ### 2. Cloudinary
 1. Create a free account; note the **Cloud name** → `VITE_CLOUDINARY_CLOUD_NAME`.
@@ -43,8 +90,8 @@ src/
   pages/                                    route-level screens
   context/                                  ContentContext (live Firestore data), CartContext
   services/                                 Firestore source, newsletter
-  data/                                     demo seed (used only when Firebase is not configured)
+  data/                                     demo seed and starter import content
   lib/                                      format, media URLs, WhatsApp links, catalogue filtering
   types/                                    shared TypeScript types
 ```
-Everything shown on the site (products, prices, images, banners, homepage sections, contact details, WhatsApp number, navigation, colours) is read from Firestore through `ContentContext`; components never hold hardcoded content or image URLs.
+In live mode, published storefront content is delivered through `ContentContext`. The original components, styles, typography and bundled logos are shared by Demo Mode and live mode.

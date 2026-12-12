@@ -4,3 +4,5 @@ dist
 .env.*
 !.env.example
 .wrangler
+tsconfig.tsbuildinfo
+*-debug.log

@@ -79,7 +79,6 @@ export interface HomepageSection {
 export interface InfoPage { id: string; slug: string; title: string; body: string; status: Status }
 
 export interface ContentState {
-  ready: boolean;
   settings: SiteSettings;
   categories: Category[];
   products: Product[];

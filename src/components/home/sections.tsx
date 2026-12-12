@@ -34,11 +34,11 @@ function HeroSplit({ c }: { c: Cfg }) {
 }
 
 function ProductRow({ c }: { c: Cfg }) {
-  const { products, ready } = useContent();
+  const { products, reads } = useContent();
   const src = c.source as string;
   const pick = (p: Product) => src === 'new' ? p.isNew : src === 'bestseller' ? p.bestSeller : src === 'featured' ? p.featured : src === 'sale' ? p.salePrice != null : true;
   const list = products.filter(pick).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)).slice(0, c.limit ?? 4);
-  if (ready && !list.length) return null;
+  if (reads.products === 'success' && !list.length) return null;
   return (
     <section className="container-x pt-16 md:pt-24" aria-label={c.title}>
       <h2 className="mb-8 text-center text-3xl md:text-5xl">{c.title}</h2>

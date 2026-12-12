@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useContent } from '../context/ContentContext';
 import { applyFilters, emptyFilters, inCategory, sortProducts, type Filters, type SortKey } from '../lib/catalog';
 import { effectivePrice } from '../lib/format';
-import { Empty, GridSkeleton, Icon } from '../components/common/ui';
+import { Empty, Icon } from '../components/common/ui';
 import ProductGrid from '../components/product/ProductGrid';
 import type { Category } from '../types';
 
@@ -12,7 +12,7 @@ const SORTS: [SortKey, string][] = [['featured', 'Featured'], ['newest', 'Newest
 
 /** Shared by /shop (all products) and /collections/:slug (a category, optionally smart). */
 export default function ShopView({ category, title }: { category?: Category; title: string }) {
-  const { products, categories, ready } = useContent();
+  const { products, categories } = useContent();
   const [params, setParams] = useSearchParams();
   const [open, setOpen] = useState(false);
   const [shown, setShown] = useState(PAGE);
@@ -84,7 +84,7 @@ export default function ShopView({ category, title }: { category?: Category; tit
         <div>
           <h1 className="text-4xl md:text-5xl">{f.q ? `Results for “${f.q}”` : title}</h1>
           {category?.description && <p className="mt-2 max-w-xl text-sm text-ink/60">{category.description}</p>}
-          <p className="mt-2 text-xs uppercase tracking-[0.16em] text-ink/50">{ready ? `${result.length} item${result.length === 1 ? '' : 's'}` : 'Loading…'}</p>
+          <p className="mt-2 text-xs uppercase tracking-[0.16em] text-ink/50">{`${result.length} item${result.length === 1 ? '' : 's'}`}</p>
         </div>
         <div className="flex items-center gap-3">
           <button onClick={() => setOpen(true)} className="btn-pill text-ink lg:hidden">Filters{activeCount ? ` (${activeCount})` : ''}</button>
@@ -100,7 +100,7 @@ export default function ShopView({ category, title }: { category?: Category; tit
       <div className="grid gap-10 lg:grid-cols-[230px_1fr]">
         <aside className="hidden lg:block">{Filter}</aside>
         <div>
-          {!ready ? <GridSkeleton /> : result.length === 0 ? (
+          {result.length === 0 ? (
             <Empty title="No pieces found" text="Try removing a filter or searching for something else." action={activeCount || f.q ? <button className="btn-pill text-ink" onClick={() => { clear(); set((p) => p.delete('q')); }}>Reset</button> : undefined} />
           ) : (<>
             <ProductGrid products={result.slice(0, shown)} />
