@@ -6,3 +6,6 @@ dist
 .wrangler
 tsconfig.tsbuildinfo
 *-debug.log
+
+.dev.vars
+.dev.vars.*

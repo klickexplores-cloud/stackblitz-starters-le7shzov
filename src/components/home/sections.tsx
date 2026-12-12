@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useContent } from '../../context/ContentContext';
-import { subscribeToNewsletter } from '../../services/newsletter';
+import { newsletterConfigured, subscribeToNewsletter, turnstileSiteKey } from '../../services/newsletter';
+import TurnstileChallenge from './TurnstileChallenge';
 import type { HomepageSection, Product } from '../../types';
 import Img from '../common/Img';
 import { PillLink } from '../common/ui';
@@ -125,20 +126,37 @@ function Newsletter({ c }: { c: Cfg }) {
   const [email, setEmail] = useState('');
   const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
   const [err, setErr] = useState('');
+  const [token, setToken] = useState('');
+  const [challenge, setChallenge] = useState(0);
   const submit = async (e: React.FormEvent) => {
-    e.preventDefault(); setState('busy'); setErr('');
-    try { await subscribeToNewsletter(email); setState('done'); }
-    catch (x) { setErr(x instanceof Error ? x.message : 'Something went wrong.'); setState('idle'); }
+    e.preventDefault();
+    if (!token || state === 'busy') return;
+    setState('busy');
+    setErr('');
+    try {
+      await subscribeToNewsletter(email, token);
+      setState('done');
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'Something went wrong.');
+      setState('idle');
+      setToken('');
+      setChallenge((value) => value + 1);
+    }
   };
   return (
     <section className="container-x pt-16 md:pt-24" aria-label="Newsletter">
       <div className="grid gap-8 border-t border-ink pt-12 md:grid-cols-2 md:gap-16">
         <div><h2 className="text-4xl uppercase leading-none md:text-6xl">{c.heading}</h2><p className="mt-4 max-w-sm text-sm text-ink/65">{c.text}</p></div>
-        {state === 'done' ? <p className="self-end font-serif text-2xl" role="status">Thank you — you're on the list.</p> : (
-          <form onSubmit={submit} className="flex items-end gap-4 self-end" noValidate>
-            <label className="flex-1"><span className="text-[11px] font-semibold uppercase tracking-[0.18em]">Email</span>
-              <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" className="field mt-1" placeholder="you@example.com" /></label>
-            <button disabled={state === 'busy'} className="border-b border-ink pb-2 text-[12px] font-semibold uppercase tracking-[0.18em] hover:text-burgundy disabled:opacity-40">{state === 'busy' ? '…' : 'Subscribe'}</button>
+        {state === 'done' ? <p className="self-end font-serif text-2xl" role="status">Thank you — we’ve received your request.</p> : (
+          <form onSubmit={submit} className="self-end" noValidate>
+            <div className="flex items-end gap-4">
+              <label className="flex-1"><span className="text-[11px] font-semibold uppercase tracking-[0.18em]">Email</span>
+                <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" className="field mt-1" placeholder="you@example.com" /></label>
+              <button disabled={state === 'busy' || !token} className="border-b border-ink pb-2 text-[12px] font-semibold uppercase tracking-[0.18em] hover:text-burgundy disabled:opacity-40">{state === 'busy' ? '…' : 'Subscribe'}</button>
+            </div>
+            {newsletterConfigured && turnstileSiteKey
+              ? <TurnstileChallenge key={challenge} siteKey={turnstileSiteKey} onToken={setToken} />
+              : <p className="mt-3 text-xs text-ink/65">Newsletter sign-up is currently unavailable.</p>}
           </form>)}
       </div>
       {err && <p role="alert" className="mt-3 text-right text-sm text-burgundy">{err}</p>}

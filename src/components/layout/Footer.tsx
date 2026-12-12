@@ -5,8 +5,15 @@ import Logo from './Logo';
 
 const col = 'text-[12px] uppercase tracking-[0.12em] hover:text-gold transition-colors';
 
+const helpPages = [
+  ['faq', 'FAQ'],
+  ['shipping-returns', 'Shipping & returns'],
+  ['privacy-policy', 'Privacy policy'],
+  ['terms', 'Terms & conditions'],
+];
+
 export default function Footer() {
-  const { settings, categories } = useContent();
+  const { settings, categories, pages, reads } = useContent();
   const { contact, social } = settings;
   const wa = waLink(contact.whatsapp);
   const cats = categories.filter((c) => c.visible && !c.rule).slice(0, 6);
@@ -30,10 +37,9 @@ export default function Footer() {
           <p className="mb-4 text-[11px] font-semibold uppercase tracking-[0.22em] text-gold">Help</p>
           <ul className="space-y-3">
             <li><Link className={col} to="/contact">Contact us</Link></li>
-            <li><Link className={col} to="/faq">FAQ</Link></li>
-            <li><Link className={col} to="/shipping-returns">Shipping &amp; returns</Link></li>
-            <li><Link className={col} to="/privacy-policy">Privacy policy</Link></li>
-            <li><Link className={col} to="/terms">Terms &amp; conditions</Link></li>
+            {reads.pages === 'success' && helpPages
+              .filter(([slug]) => pages.some((page) => page.slug === slug && page.status === 'published'))
+              .map(([slug, title]) => <li key={slug}><Link className={col} to={`/${slug}`}>{title}</Link></li>)}
           </ul>
         </div>
         <div className="md:col-span-3">

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { createMockUserToken } from '@firebase/util';
+import { SubscriberWriter } from '../newsletter/firebase.mjs';
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
   collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, getDocs, getFirestore,
@@ -25,6 +28,7 @@ const guest = client();
 const admin = client('approved');
 const customer = client('customer');
 const stringRole = client('string-role');
+const newsletterWriter = client('newsletter-writer');
 const denied = (operation) => assert.rejects(operation, { code: 'permission-denied' });
 const endpoint = `http://${host}:${port}/v1/projects/${projectId}/databases/(default)/documents`;
 
@@ -42,6 +46,11 @@ after(async () => {
 });
 
 test('Firestore rules and starter import in the isolated emulator', async (t) => {
+  const activeRules = await fetch(`http://${host}:${port}/emulator/v1/projects/${projectId}:securityRules`, {
+    method: 'PUT',
+    body: JSON.stringify({ rules: { files: [{ content: await readFile(new URL('../firestore.rules', import.meta.url), 'utf8') }] } }),
+  });
+  assert.ok(activeRules.ok, await activeRules.text());
   const clear = await fetch(`http://${host}:${port}/emulator/v1/projects/${projectId}/databases/(default)/documents`, { method: 'DELETE' });
   assert.ok(clear.ok, await clear.text());
   await fixture('administrators/approved', { role: { booleanValue: true } });
@@ -92,21 +101,59 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     }
   });
 
-  await t.test('newsletter writes are validated and duplicate submissions are idempotent', async () => {
+  await t.test('canonical subscriber records are private and the Worker identity can only create', async () => {
     const email = 'person@example.test';
-    const subscriber = doc(guest, 'subscribers', email);
-    await setDoc(subscriber, { email, source: 'website' }, { merge: true });
-    await setDoc(subscriber, { email, source: 'website' }, { merge: true });
-    await denied(updateDoc(subscriber, { source: 'tampered' }));
-    await denied(deleteDoc(subscriber));
-    await denied(setDoc(doc(guest, 'subscribers/wrong-id'), { email, source: 'website' }));
-    await denied(setDoc(doc(guest, 'subscribers/UPPER@example.test'), { email: 'UPPER@example.test', source: 'website' }));
-    await denied(setDoc(doc(guest, 'subscribers/a..b@example.test'), { email: 'a..b@example.test', source: 'website' }));
-    await denied(setDoc(doc(guest, 'subscribers/new@example.test'), { email: 'new@example.test', source: 'website', role: true }));
-    for (const database of [guest, customer, admin]) {
-      await denied(getDoc(doc(database, 'subscribers', email)));
+    const payload = { email, source: 'website' };
+    await fixture('newsletter_writers/newsletter-writer', { enabled: { booleanValue: true } });
+    await fixture('subscribers/person@example.test', {
+      email: { stringValue: email }, source: { stringValue: 'website' }, privateField: { stringValue: 'migration metadata' },
+    });
+
+    for (const database of [guest, customer, admin, newsletterWriter]) {
       await denied(getDocs(collection(database, 'subscribers')));
+      await denied(getDoc(doc(database, 'subscribers', email)));
+      await denied(setDoc(doc(database, 'subscribers', email), payload, { merge: true }));
+      await denied(deleteDoc(doc(database, 'subscribers', email)));
+      await denied(getDoc(doc(database, 'newsletter_writers/newsletter-writer')));
     }
+    for (const database of [guest, customer, admin]) {
+      await denied(setDoc(doc(database, 'subscribers/new@example.test'), { email: 'new@example.test', source: 'website' }));
+      await denied(setDoc(doc(database, 'newsletter_writers/another'), { enabled: true }));
+    }
+    const sameAndMissing = ['person@example.test', 'missing@example.test'];
+    for (const id of sameAndMissing) {
+      const fields = { email: { stringValue: id }, source: { stringValue: 'website' } };
+      for (const [method, target] of [
+        ['GET', `${endpoint}/subscribers/${id}`],
+        ['PATCH', `${endpoint}/subscribers/${id}?updateMask.fieldPaths=email&updateMask.fieldPaths=source`],
+        ['POST', `${endpoint}/subscribers?documentId=${id}`],
+      ]) {
+        const response = await fetch(target, { method, body: method === 'GET' ? undefined : JSON.stringify({ fields }) });
+        assert.equal(response.status, 403);
+        const body = await response.json();
+        assert.equal(body.error?.status, 'PERMISSION_DENIED');
+        assert.equal(body.fields, undefined);
+      }
+    }
+
+    const token = createMockUserToken({ sub: 'newsletter-writer' }, projectId);
+    const writer = new SubscriberWriter({ FIREBASE_PROJECT_ID: projectId }, (url, init) => {
+      const target = new URL(url);
+      if (target.hostname === 'identitytoolkit.googleapis.com') {
+        return Response.json({ idToken: token, expiresIn: '3600' });
+      }
+      return fetch(`http://${host}:${port}${target.pathname}${target.search}`, init);
+    });
+    await writer.create(email); // A duplicate must preserve the existing migrated record.
+    await writer.create('new@example.test');
+    await writer.create('new@example.test');
+    const stored = await fetch(`${endpoint}/subscribers/${email}`, { headers: { authorization: 'Bearer owner' } });
+    assert.equal((await stored.json()).fields.privateField.stringValue, 'migration metadata');
+    await denied(setDoc(doc(newsletterWriter, 'subscribers/wrong-id'), payload));
+    await denied(setDoc(doc(newsletterWriter, 'subscribers/newer@example.test'), {
+      email: 'newer@example.test', source: 'website', privateField: 'extra',
+    }));
+    await denied(setDoc(doc(newsletterWriter, 'products/writer-cannot-edit'), { status: 'published' }));
   });
 
   await t.test('administrator import creates missing entries, preserves existing entries, and is repeatable', async () => {
@@ -126,6 +173,62 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       assert.equal((await getDocs(query(collection(guest, 'products'), where('status', '==', 'published')))).size, 0);
       await denied(getDoc(doc(guest, 'media/ex-burgundy-2pc-1')));
       assert.ok((await getDoc(doc(guest, 'media/hero-1'))).exists());
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test('legacy cutover preserves settings, catalog, images, navigation and section links', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null } });
+    try {
+      const { findLegacyContent, migrateLegacyContent } = await server.ssrLoadModule('/src/services/migrateContent.ts');
+      const { starterDocuments } = await server.ssrLoadModule('/src/data/starterContent.ts');
+      const legacy = starterDocuments().filter(({ path }) =>
+        ['site_settings/main', 'categories/suits', 'products/ex-burgundy-2pc', 'homepage_sections/s1', 'media/hero-1', 'media/ex-burgundy-2pc-1', 'pages/about'].includes(path));
+      function toFirestore(value) {
+        if (value === null) return { nullValue: null };
+        if (Array.isArray(value)) return { arrayValue: { values: value.map(toFirestore) } };
+        if (typeof value === 'object') return { mapValue: { fields: fieldsOf(value) } };
+        if (typeof value === 'number') return Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value };
+        return { [typeof value === 'boolean' ? 'booleanValue' : 'stringValue']: value };
+      }
+      function fieldsOf(value) {
+        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, toFirestore(entry)]));
+      }
+      const ours = new Map(legacy.map(({ path, data: { status: _status, ...data } }) => [path, data]));
+      for (const [path, data] of ours) await fixture(path, fieldsOf(data));
+
+      await denied(findLegacyContent(customer));
+      const audited = await findLegacyContent(admin);
+      assert.deepEqual(new Set(audited.map(({ ref }) => ref.path)), new Set(ours.keys()));
+      const choices = audited.map((record) => ({ record, status: record.ref.path === 'pages/about' ? 'draft' : 'published' }));
+      const [first] = choices;
+      await assert.rejects(migrateLegacyContent(customer, choices), { code: 'invalid-argument' });
+      await fixture(first.record.ref.path, fieldsOf({ ...ours.get(first.record.ref.path), note: 'edit after audit' }));
+      const result = await migrateLegacyContent(admin, choices);
+      assert.deepEqual(result.skipped, [first.record.ref.path]);
+      assert.equal(result.updated.length, 6);
+
+      const rereview = await findLegacyContent(admin);
+      assert.equal(rereview.length, 1);
+      await migrateLegacyContent(admin, [{ record: rereview[0], status: 'published' }]);
+      for (const { record, status } of choices) {
+        const path = record.ref.path;
+        const edited = path === first.record.ref.path ? { note: 'edit after audit' } : {};
+        assert.deepEqual((await getDoc(doc(admin, path))).data(), { ...ours.get(path), ...edited, status });
+        if (status === 'published') assert.ok((await getDoc(doc(guest, path))).exists());
+        else await denied(getDoc(doc(guest, path)));
+      }
+      assert.deepEqual(await findLegacyContent(admin), []);
+      assert.equal((await migrateLegacyContent(admin, choices)).updated.length, 0);
+      const removedPath = 'categories/removed-before-migration';
+      await fixture(removedPath, { name: { stringValue: 'Removed' } });
+      const [removed] = await findLegacyContent(admin);
+      await deleteDoc(doc(admin, removedPath));
+      assert.deepEqual(await migrateLegacyContent(admin, [{ record: removed, status: 'published' }]), {
+        updated: [], skipped: [removedPath],
+      });
+      assert.equal((await getDoc(doc(admin, removedPath))).exists(), false);
     } finally {
       await server.close();
     }

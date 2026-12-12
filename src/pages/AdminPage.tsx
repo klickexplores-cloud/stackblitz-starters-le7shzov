@@ -5,6 +5,7 @@ import { doc, onSnapshot, type Unsubscribe } from 'firebase/firestore';
 import { auth, db, firebaseConfigError } from '../lib/firebase';
 import { initializeStarterContent, reviewStarterContent } from '../services/initializeContent';
 import Logo from '../components/layout/Logo';
+import LegacyContentMigration from '../components/admin/LegacyContentMigration';
 
 type Access = 'checking' | 'signed-out' | 'allowed' | 'denied' | 'error';
 const loginPath = '/admin/login';
@@ -106,7 +107,7 @@ export default function AdminPage() {
           </form>
         ) : (
           <>
-            {access === 'allowed' ? <ContentInitialization database={db} />
+            {access === 'allowed' ? <><LegacyContentMigration database={db} /><ContentInitialization database={db} /></>
               : access === 'denied' ? <p className="mt-5" role="alert">This account does not have administrator access.</p>
               : (
                 <div className="mt-5">
