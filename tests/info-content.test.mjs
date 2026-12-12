@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createServer } from 'vite';
 import {
   findPublishedPage, legacyPageBlocks, pagePlainText, sanitizeBlocks, sanitizeHref, sanitizeRichText, validatePage,
 } from '../src/lib/infoContent.ts';
@@ -51,4 +52,31 @@ test('legacy paragraphs round-trip and aliases resolve to published pages only',
   assert.throws(() => validatePage({ title: 'Catalog', slug: 'shop', blocks: [] }), /reserved/);
   assert.throws(() => validatePage({ title: 'Bad', slug: '//example.test', blocks: [] }), /slug/);
   assert.throws(() => validatePage({ title: 'Large', slug: 'large', blocks: legacyPageBlocks('x'.repeat(200_001)) }), /too large/);
+});
+
+test('shared image URLs reject malformed records and preserve safe bundled and delivery URLs', async () => {
+  const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null } });
+  try {
+    const { mediaSrc, httpsMediaUrl } = await server.ssrLoadModule('/src/lib/media.ts');
+    const { demoState } = await server.ssrLoadModule('/src/data/demoSeed.ts');
+    for (const url of [
+      undefined, null, {}, 123, '', 'https://', 'https:///example.test/a.jpg',
+      'https://user:pass@example.test/a.jpg', 'https://example.test/a\nb.jpg', 'http://example.test/a.jpg',
+      '//example.test/a.jpg', 'javascript:alert(1)', 'data:text/html,unsafe', 'data:image/svg+xml,unsafe',
+    ]) {
+      assert.equal(httpsMediaUrl(url), undefined);
+      assert.equal(mediaSrc({ url, version: 1 }), undefined);
+    }
+    assert.equal(mediaSrc(undefined), undefined);
+    assert.equal(httpsMediaUrl('/logo-color.png'), undefined);
+    assert.equal(mediaSrc({ url: '/logo-color.png', version: 1 }), '/logo-color.png?v=1');
+    const starter = Object.values(demoState.media).find(({ url }) => url.startsWith('data:')).url;
+    assert.equal(mediaSrc({ url: starter, version: 1 }), starter);
+    assert.equal(mediaSrc({ url: 'https://res.cloudinary.com/store/image/upload/a.jpg?x=y#detail', version: 2 }, 450),
+      'https://res.cloudinary.com/store/image/upload/f_auto,q_auto,w_450,c_limit/a.jpg?x=y&v=2#detail');
+    assert.equal(mediaSrc({ url: 'https://other.test/res.cloudinary.com/upload/photo.jpg' }),
+      'https://other.test/res.cloudinary.com/upload/photo.jpg');
+  } finally {
+    await server.close();
+  }
 });

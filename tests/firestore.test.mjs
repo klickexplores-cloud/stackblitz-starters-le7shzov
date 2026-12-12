@@ -26,6 +26,7 @@ function client(uid) {
 
 const guest = client();
 const admin = client('approved');
+const secondAdmin = client('second-admin');
 const customer = client('customer');
 const stringRole = client('string-role');
 const newsletterWriter = client('newsletter-writer');
@@ -54,6 +55,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
   const clear = await fetch(`http://${host}:${port}/emulator/v1/projects/${projectId}/databases/(default)/documents`, { method: 'DELETE' });
   assert.ok(clear.ok, await clear.text());
   await fixture('administrators/approved', { role: { booleanValue: true } });
+  await fixture('administrators/second-admin', { role: { booleanValue: true } });
   await fixture('administrators/string-role', { role: { stringValue: 'true' } });
   await fixture('customers/customer', { email: { stringValue: 'private@example.test' } });
   await fixture('orders/private', { email: { stringValue: 'private@example.test' } });
@@ -77,7 +79,8 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const published = doc(admin, path, publishedId);
       const publicQuery = query(collection(guest, path), where('status', '==', 'published'));
       assert.equal((await getDocs(publicQuery)).size, 0);
-      await setDoc(published, { status: 'published', marker: 'preserve' });
+      await setDoc(published, path === 'pages' ? { status: 'published', title: 'Fixture', slug: publishedId }
+        : { status: 'published', marker: 'preserve' });
       await setDoc(doc(admin, path, 'draft-fixture'), { status: 'draft' });
       await denied(setDoc(doc(admin, path, 'no-status'), { marker: 'invalid' }));
       await denied(setDoc(doc(customer, path, 'rejected'), { status: 'published' }));
@@ -198,6 +201,13 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const ours = new Map(legacy.map(({ path, data: { status: _status, ...data } }) => [path, data]));
       for (const [path, data] of ours) await fixture(path, fieldsOf(data));
 
+      const privatePage = 'pages/legacy-editorial';
+      await fixture(privatePage, fieldsOf({ title: 'Older page', slug: 'legacy-editorial', body: 'Public text', editorNotes: 'Private' }));
+      const pageReview = (await findLegacyContent(admin)).find(({ ref }) => ref.path === privatePage);
+      assert.deepEqual(await migrateLegacyContent(admin, [{ record: pageReview, status: 'published' }]), { updated: [], skipped: [privatePage] });
+      await denied(getDoc(doc(guest, privatePage)));
+      await migrateLegacyContent(admin, [{ record: pageReview, status: 'draft' }]);
+
       await denied(findLegacyContent(customer));
       const audited = await findLegacyContent(admin);
       assert.deepEqual(new Set(audited.map(({ ref }) => ref.path)), new Set(ours.keys()));
@@ -241,7 +251,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const { legacyPageBlocks } = await server.ssrLoadModule('/src/lib/infoContent.ts');
 
       const id = 'cms-fixture';
-      const original = { title: 'Existing page', slug: 'cms-original', status: 'published', body: 'Original public paragraph.', earlierField: 'keep this' };
+      const original = { title: 'Existing page', slug: 'cms-original', status: 'published', body: 'Original public paragraph.' };
       await setDoc(doc(admin, 'pages', id), original);
       const originalWorkspace = await loadPageWorkspace(admin, id);
       const changed = {
@@ -264,6 +274,18 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const saved = await loadPageWorkspace(admin, id);
       assert.equal(saved.fields.slug, changed.slug);
       await assert.rejects(commitPage(admin, saved, 'publish', changed), /published media library/);
+      for (const media of [
+        { status: 'draft', url: 'https://cdn.example.test/photo.png' },
+        { status: 'published' },
+        { status: 'published', url: 123 },
+        { status: 'published', url: 'javascript:alert(1)' },
+        { status: 'published', url: 'http://cdn.example.test/photo.png' },
+        { status: 'published', url: '//cdn.example.test/photo.png' },
+      ]) {
+        await setDoc(doc(admin, 'media/cms-hero'), media);
+        await assert.rejects(commitPage(admin, saved, 'publish', changed), /valid HTTPS URL/);
+        assert.deepEqual((await getDoc(doc(guest, 'pages', id))).data(), original);
+      }
       await setDoc(doc(admin, 'media/cms-hero'), { status: 'published', url: 'https://cdn.example.test/photo.png' });
       function observedTitle(title, action) {
         return new Promise((resolve, reject) => {
@@ -284,7 +306,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const live = (await getDoc(doc(guest, 'pages', id))).data();
       assert.equal(live.title, changed.title);
       assert.equal(live.slug, changed.slug);
-      assert.equal(live.earlierField, original.earlierField);
+      assert.deepEqual(Object.keys(live).sort(), ['aliases', 'blocks', 'body', 'id', 'slug', 'status', 'title']);
       assert.deepEqual(live.aliases, [original.slug]);
       assert.equal(JSON.parse(live.blocks)[1].mediaId, 'cms-hero');
       await denied(getDoc(doc(guest, 'page_slug_claims', original.slug)));
@@ -308,4 +330,104 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       await server.close();
     }
   });
+  await t.test('publishing legacy pages exposes only allowed fields and atomically preserves older data in a private archive', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null } });
+    try {
+      const { loadPageWorkspace, commitPage } = await server.ssrLoadModule('/src/services/infoPages.ts');
+      for (const status of ['draft', 'published']) {
+        const id = `archive-${status}`;
+        const previous = {
+          title: 'Legacy title', slug: id, body: 'Legacy body.',
+          status, editorNotes: 'Private notes', updatedBy: 'internal-uid', revision: 'old-revision',
+        };
+        const path = `pages/${id}`;
+        const published = doc(admin, path);
+        // Include pages created before these rules, when published documents could have extra fields.
+        await fixture(path, Object.fromEntries(Object.entries(previous).map(([key, value]) => [key, { stringValue: value }])));
+        if (status === 'draft') await denied(getDoc(doc(guest, path)));
+        await denied(updateDoc(published, { status: 'published' }));
+        await denied(setDoc(published, { title: previous.title, slug: id, body: previous.body, status: 'published' }));
+        const workspace = await loadPageWorkspace(admin, id);
+        await commitPage(admin, workspace, 'publish', workspace.fields);
+        const guestData = (await getDoc(doc(guest, path))).data();
+        assert.deepEqual(Object.keys(guestData).sort(), ['aliases', 'blocks', 'body', 'id', 'slug', 'status', 'title']);
+        assert.equal(guestData.body, previous.body);
+        const storefront = await getDocs(query(collection(guest, 'pages'), where('status', '==', 'published')));
+        assert.deepEqual(storefront.docs.find((page) => page.id === id).data(), guestData);
+        await denied(updateDoc(published, { editorNotes: 'Direct write' }));
+        const revision = (await getDoc(doc(admin, 'page_drafts', id))).data().revision;
+        const archive = `page_publication_archives/${id}/versions/${revision}`;
+        assert.deepEqual((await getDoc(doc(admin, archive))).data(), previous);
+        await denied(getDoc(doc(guest, archive)));
+        await denied(getDoc(doc(customer, archive)));
+        await denied(setDoc(doc(customer, `page_publication_archives/${id}/versions/forged`), previous));
+        await denied(getDocs(collection(guest, 'page_publication_archives', id, 'versions')));
+        await denied(updateDoc(doc(admin, archive), { editorNotes: 'Changed' }));
+        await denied(deleteDoc(doc(admin, archive)));
+      }
+      await denied(setDoc(doc(admin, 'pages/extras'), { title: 'No', slug: 'extras', status: 'published', editorial: 'Private' }));
+      const id = 'older-blocks';
+      const path = `pages/${id}`;
+      const originalBlock = {
+        mapValue: { fields: { id: { stringValue: 'old-block' }, type: { stringValue: 'image' }, mediaId: { stringValue: 'cms-hero' } } },
+      };
+      await fixture(path, {
+        title: { stringValue: 'Older blocks' }, slug: { stringValue: id }, status: { stringValue: 'draft' },
+        blocks: { arrayValue: { values: [originalBlock] } },
+      });
+      const workspace = await loadPageWorkspace(admin, id);
+      await commitPage(admin, workspace, 'publish', workspace.fields);
+      const revision = (await getDoc(doc(admin, 'page_drafts', id))).data().revision;
+      const archive = await getDoc(doc(admin, `page_publication_archives/${id}/versions/${revision}`));
+      assert.deepEqual(archive.data().blocks, [{ id: 'old-block', type: 'image', mediaId: 'cms-hero' }]);
+      assert.equal(JSON.parse((await getDoc(doc(guest, path))).data().blocks)[0].mediaId, 'cms-hero');
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test('a second administrator cannot silently replace or be replaced after unpublication', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null } });
+    try {
+      const { loadPageWorkspace, loadCommittedPageWorkspace, commitPage, PageConflictError } =
+        await server.ssrLoadModule('/src/services/infoPages.ts');
+      const id = 'shared-page';
+      const seed = await loadPageWorkspace(admin, id);
+      const fields = { title: 'Original', slug: id, blocks: [] };
+      await commitPage(admin, seed, 'publish', fields);
+      const openA = await loadPageWorkspace(admin, id);
+      const openB = await loadPageWorkspace(secondAdmin, id);
+      const editsA = { ...fields, title: 'Unsaved edits from A' };
+      const editsB = { ...fields, title: 'New revision from B' };
+
+      const unpublished = await commitPage(admin, openA, 'unpublish', editsA);
+      await denied(getDoc(doc(guest, 'pages', id)));
+      const afterUnpublish = await loadCommittedPageWorkspace(admin, id, unpublished);
+      assert.equal(afterUnpublish.fields.title, fields.title);
+      await assert.rejects(commitPage(secondAdmin, openB, 'save', editsB), PageConflictError);
+      await commitPage(secondAdmin, await loadPageWorkspace(secondAdmin, id), 'save', editsB);
+      await assert.rejects(loadCommittedPageWorkspace(admin, id, unpublished), PageConflictError);
+
+      for (const action of ['save', 'publish', 'unpublish']) {
+        await assert.rejects(commitPage(admin, openA, action, editsA), PageConflictError);
+        await assert.rejects(commitPage(admin, afterUnpublish, action, editsA), PageConflictError);
+      }
+      const resolved = await loadPageWorkspace(admin, id);
+      assert.equal(resolved.fields.title, editsB.title);
+      const merged = { ...resolved.fields, title: 'Manually reconciled' };
+      const result = await commitPage(admin, resolved, 'publish', merged);
+      assert.equal((await loadCommittedPageWorkspace(admin, id, result)).fields.title, merged.title);
+      assert.equal((await getDoc(doc(guest, 'pages', id))).data().title, merged.title);
+      const current = await loadCommittedPageWorkspace(admin, id, result);
+      const unsaved = { ...current.fields, title: 'Kept through unpublish' };
+      const unpublishWithoutRace = await commitPage(admin, current, 'unpublish', unsaved);
+      const privateWorkspace = await loadCommittedPageWorkspace(admin, id, unpublishWithoutRace);
+      await commitPage(admin, privateWorkspace, 'save', unsaved);
+      assert.equal((await loadPageWorkspace(secondAdmin, id)).fields.title, unsaved.title);
+      await denied(getDoc(doc(guest, 'pages', id)));
+    } finally {
+      await server.close();
+    }
+  });
+
 });

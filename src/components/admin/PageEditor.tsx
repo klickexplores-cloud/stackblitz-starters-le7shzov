@@ -3,8 +3,9 @@ import { Link, useBeforeUnload, useBlocker, useLocation, useNavigate, useParams,
 import { ArrowDown, ArrowLeft, ArrowUp, Eye, Image, Monitor, Plus, Smartphone, Trash2, Type } from 'lucide-react';
 import InfoContent, { InfoBlockView } from '../common/InfoContent';
 import { useContent } from '../../context/ContentContext';
+import { httpsMediaUrl } from '../../lib/media';
 import { informationPages, maxBlocks, type Alignment, type InfoBlock, type PageFields } from '../../lib/infoContent';
-import { commitPage, loadPageWorkspace, type PageAction, type PageWorkspace } from '../../services/infoPages';
+import { commitPage, hasUnpublishedDraft, loadCommittedPageWorkspace, loadPageWorkspace, PageConflictError, type PageAction, type PageWorkspace } from '../../services/infoPages';
 import { adminButton, adminInput, adminPrimary, useAdmin } from './AdminShell';
 import AdminConfirm from './AdminConfirm';
 import RichTextEditor from './RichTextEditor';
@@ -12,6 +13,10 @@ import './editor.css';
 
 const empty: PageFields = { title: '', slug: '', blocks: [] };
 type Confirmation = 'publish' | 'unpublish' | 'discard' | { remove: string };
+
+function mediaLabel(item: { id: string; name?: unknown }) {
+  return typeof item.name === 'string' && item.name.trim() ? item.name : item.id;
+}
 
 function blankText(): InfoBlock {
   return { id: crypto.randomUUID(), type: 'text', content: { type: 'doc', content: [{ type: 'paragraph' }] } };
@@ -59,7 +64,9 @@ function PageEditorSession({ pageId, create, template }: {
     return () => setEditorLocked(false);
   }, [locked, setEditorLocked]);
 
-  const library = useMemo(() => Object.values(media).sort((a, b) => a.name.localeCompare(b.name)), [media]);
+  const library = useMemo(() => Object.values(media)
+    .filter((item) => httpsMediaUrl(item.url))
+    .sort((a, b) => mediaLabel(a).localeCompare(mediaLabel(b))), [media]);
 
   useEffect(() => {
     if (!id) return;
@@ -87,7 +94,7 @@ function PageEditorSession({ pageId, create, template }: {
   }, [locked, navigate, notice, redirect]);
 
   const isLive = workspace?.published.data()?.status === 'published';
-  const hasDraft = workspace?.draft.exists() && workspace.draft.data()?.revision !== workspace.published.data()?.revision;
+  const hasDraft = hasUnpublishedDraft(workspace?.published.data(), workspace?.draft.data());
 
   function reload() {
     if (dirty && !window.confirm('Reload this page and discard its unsaved changes?')) return;
@@ -126,21 +133,23 @@ function PageEditorSession({ pageId, create, template }: {
     setNotice('');
     setBusy(true);
     try {
-      await commitPage(database, workspace, action, fields);
+      const committed = await commitPage(database, workspace, action, fields);
       const message = action === 'publish' ? 'Page published. The storefront updates automatically.'
         : action === 'unpublish' ? 'Page unpublished. Its content remains available in the editor.'
         : 'Draft saved.';
       setNotice(message);
       try {
-        const updated = await loadPageWorkspace(database, workspace.id);
+        const updated = await loadCommittedPageWorkspace(database, workspace.id, committed);
         setWorkspace(updated);
         if (action !== 'unpublish') setFields(updated.fields);
         if (create) setRedirect(`/admin/pages/edit/${encodeURIComponent(workspace.id)}`);
-      } catch {
+      } catch (error) {
         setNeedsReload(true);
-        setFailure('The change was saved, but the updated page couldn’t be loaded. Reload before making another change.');
+        setFailure(error instanceof PageConflictError ? error.message
+          : 'The change was saved, but the updated page couldn’t be loaded. Reload before making another change.');
       }
     } catch (error) {
+      if (error instanceof PageConflictError) setNeedsReload(true);
       setFailure(error instanceof Error ? error.message : 'Couldn’t save the page. Please try again.');
     } finally {
       setBusy(false);
@@ -232,8 +241,8 @@ function PageEditorSession({ pageId, create, template }: {
                         <label className="block text-sm font-medium">Published media
                           <select className={adminInput} value={block.mediaId} onChange={(event) => updateBlock({ ...block, mediaId: event.target.value })}>
                             <option value="">Choose an image</option>
-                            {block.mediaId && !media[block.mediaId] && <option value={block.mediaId}>Image unavailable</option>}
-                            {library.map((item) => <option key={item.id} value={item.id}>{item.name || item.id}</option>)}
+                            {block.mediaId && !library.some((item) => item.id === block.mediaId) && <option value={block.mediaId}>Image unavailable</option>}
+                            {library.map((item) => <option key={item.id} value={item.id}>{mediaLabel(item)}</option>)}
                           </select>
                         </label>
                         {reads.media !== 'success' && <p role="status" className="text-sm text-ink/65">Published media is unavailable.</p>}

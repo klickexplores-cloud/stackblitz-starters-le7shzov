@@ -29,10 +29,43 @@ service cloud.firestore {
     match /{collectionName}/{documentId} {
       allow read: if isStorefrontCollection(collectionName) && resource.data.status == 'published';
       allow read: if isStorefrontCollection(collectionName) && isAdministrator();
-      allow create, update: if isStorefrontCollection(collectionName)
+      allow create, update: if isStorefrontCollection(collectionName) && collectionName != 'pages'
         && isAdministrator()
         && request.resource.data.status in ['draft', 'published'];
       allow delete: if isStorefrontCollection(collectionName) && isAdministrator();
+    }
+
+    function publicPageFields() {
+      return ['id', 'title', 'slug', 'body', 'blocks', 'aliases', 'status'];
+    }
+
+    function validPublicPage(page, pageId) {
+      return page.keys().hasOnly(publicPageFields())
+        && page.get('title', null) is string
+        && page.get('slug', null) is string
+        && page.get('id', pageId) == pageId
+        && page.get('body', '') is string
+        && page.get('blocks', '') is string
+        && page.get('aliases', []) is list;
+    }
+
+    function archivedLegacyPage(pageId) {
+      let draft = getAfter(/databases/$(database)/documents/page_drafts/$(pageId));
+      let revision = draft.data.revision;
+      let archive = /databases/$(database)/documents/page_publication_archives/$(pageId)/versions/$(revision);
+      return revision is string && !exists(archive) && getAfter(archive).data == resource.data;
+    }
+
+    match /pages/{pageId} {
+      allow create: if isAdministrator() && (request.resource.data.status == 'draft'
+        || (request.resource.data.status == 'published' && validPublicPage(request.resource.data, pageId)));
+      allow update: if isAdministrator() && (request.resource.data.status == 'draft'
+        || (request.resource.data.status == 'published' && validPublicPage(request.resource.data, pageId)
+          && (validPublicPage(resource.data, pageId) || archivedLegacyPage(pageId))));
+    }
+
+    match /page_publication_archives/{pageId}/versions/{revision} {
+      allow read, create: if isAdministrator();
     }
 
     match /page_drafts/{pageId} {

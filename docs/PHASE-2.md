@@ -41,14 +41,18 @@ The visual information-page milestone is available on the Phase 2 branch. The ex
    ```
 
 4. Run `npm run dev` and sign in at [http://localhost:5173/admin/login](http://localhost:5173/admin/login) with the fixture account. In a fresh emulator, use **Dashboard → Storefront setup tools → Import starter content** to populate sample pages and published media. Review the proposed import before applying it.
-5. Open **Pages**, edit an existing page or choose **New page**. Use the text toolbar for headings, lists, links, alignment and formatting. Use the block arrows to reorder content. Image blocks select existing published media records. Switch to **Preview** and compare Desktop and Mobile.
+5. Open **Pages**, edit an existing page or choose **New page**. Use the text toolbar for headings, lists, links, alignment and formatting. Use the block arrows to reorder content. Image blocks select existing published media records with valid HTTPS URLs. Switch to **Preview** and compare Desktop and Mobile.
 6. Use **Save draft**, then check the old public page in a separate signed-out session. Choose **Publish** and confirm to update the public page. A renamed page keeps its previous URL as an alias. Choose **Unpublish** to hide the page and its Help link while retaining content in the editor.
 
 ## Data and access model
 
-The private `page_drafts` collection holds editable content. Publishing copies a sanitized snapshot into `pages`, which the public storefront already watches. Transactions compare the saved editorial version, preserve unrelated fields and claim public slugs to prevent concurrent collisions. Existing plain text pages render with their original layout and can be opened in the block editor directly.
+The private `page_drafts` collection holds editable content. Publishing copies a sanitized snapshot into `pages`, which the public storefront already watches. Transactions compare the loaded draft and publication versions and claim public slugs to prevent concurrent collisions. If another administrator saves while your editor is open, copy any unsaved text, reload and review their version, then reapply your changes deliberately. Unpublishing keeps your local edits tied to the draft revision you opened. Existing plain text pages render with their original layout and can be opened in the block editor directly.
 
-Drafts and slug claims use the existing administrator role. The rules for the public collections and newsletter are unchanged. Links are restricted to HTTP, HTTPS and internal paths. Content is rendered through approved React elements. A media item must already be published to be attached to a live page.
+Drafts, slug claims and publication archives use the existing administrator role. The rules restrict newly published page documents to `id`, `title`, `slug`, `body`, `blocks`, `aliases` and `status`. When an older record has extra fields or uses a different schema, publishing saves the full previous record in `page_publication_archives/{pageId}/versions/{revision}` within the same transaction. These archives are private and immutable through client rules. Newsletter rules are unchanged.
+
+Before a live rollout, audit existing **published** page records for extra fields. An already-public document remains readable until it is safely republished or unpublished. Review the title, slug and body in the page editor before publishing. The migration tool directs pages with legacy fields to the editor so those fields can be archived. Deploy the application and corresponding Firestore rules together during the separately approved rollout.
+
+Links are restricted to HTTP, HTTPS and internal paths. Content is rendered through approved React elements. To publish an image block, select a published media record with a valid HTTPS URL. Existing storefront images can still use bundled assets and starter artwork. Missing, unpublished, invalid or failed images display the existing fallback. The editor and archive use Firestore and Firebase Authentication and require no additional billing features.
 
 Run `npm run typecheck`, `npm test`, `npm run test:firebase` and `npm run build` after changes. Use the [private staging guide](SETUP.md) for an isolated cloud project.
 

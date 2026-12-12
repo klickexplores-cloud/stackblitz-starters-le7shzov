@@ -3,6 +3,28 @@ import {
   type DocumentData, type DocumentSnapshot, type Firestore,
 } from 'firebase/firestore';
 import { legacyPageBlocks, pagePlainText, readPageBlocks, slugPattern, validatePage, type PageFields } from '../lib/infoContent';
+import { httpsMediaUrl } from '../lib/media';
+
+const publicPageKeys = new Set(['id', 'title', 'slug', 'body', 'blocks', 'aliases', 'status']);
+
+function hasLegacyPageFields(page: DocumentData) {
+  return Object.keys(page).some((key) => !publicPageKeys.has(key));
+}
+
+// The bulk status migration cannot archive or sanitize a page snapshot.
+export function canMigratePageStatus(pageId: string, page: DocumentData) {
+  return !hasLegacyPageFields(page) && typeof page.title === 'string' && typeof page.slug === 'string'
+    && (!Object.hasOwn(page, 'id') || page.id === pageId)
+    && (!Object.hasOwn(page, 'body') || typeof page.body === 'string')
+    && (!Object.hasOwn(page, 'blocks') || typeof page.blocks === 'string')
+    && (!Object.hasOwn(page, 'aliases') || Array.isArray(page.aliases));
+}
+
+export class PageConflictError extends Error {
+  constructor() {
+    super('This page changed after you opened it. Copy any unsaved edits, then reload and review the latest version before saving.');
+  }
+}
 
 export interface PageWorkspace {
   id: string;
@@ -38,7 +60,7 @@ export async function listInformationPages(database: Firestore) {
       aliases: existingAliases(snapshot, fields.slug),
       live: snapshot?.status === 'published',
       liveSlug: snapshot?.status === 'published' && typeof snapshot.slug === 'string' ? snapshot.slug : undefined,
-      pending: Boolean(draft && draft.revision !== snapshot?.revision),
+      pending: hasUnpublishedDraft(snapshot, draft),
     };
   }).sort((a, b) => a.title.localeCompare(b.title));
 }
@@ -68,45 +90,64 @@ async function assertLegacySlugAvailable(database: Firestore, slug: string, page
   }
 }
 
-function editorialVersion(snapshot: DocumentSnapshot<DocumentData>) {
-  const page = snapshot.data();
+export function hasUnpublishedDraft(published: DocumentData | undefined, draft: DocumentData | undefined) {
+  return Boolean(draft && (published?.status !== 'published'
+    || JSON.stringify(getFields(draft)) !== JSON.stringify(getFields(published))));
+}
+
+function editorialVersion(page: DocumentData | undefined) {
   if (!page) return '';
-  // Compare edited fields rather than SDK cache metadata. Unknown fields survive merge writes.
-  return JSON.stringify([
-    getFields(page), page.status, page.aliases, page.revision, page.updatedAt,
-  ]);
+  return JSON.stringify([getFields(page), page.status, page.aliases, page.revision]);
+}
+
+interface PageVersions {
+  published: string;
+  draft: string;
+}
+
+function workspaceVersions(workspace: Pick<PageWorkspace, 'published' | 'draft'>): PageVersions {
+  return { published: editorialVersion(workspace.published.data()), draft: editorialVersion(workspace.draft.data()) };
+}
+
+function checkVersions(actual: PageVersions, expected: PageVersions) {
+  if (actual.published !== expected.published || actual.draft !== expected.draft) throw new PageConflictError();
+}
+
+export async function loadCommittedPageWorkspace(database: Firestore, id: string, expected: PageVersions) {
+  const workspace = await loadPageWorkspace(database, id);
+  checkVersions(workspaceVersions(workspace), expected);
+  return workspace;
 }
 
 export async function commitPage(database: Firestore, workspace: PageWorkspace, action: PageAction, input: PageFields) {
   const fields = action === 'unpublish' ? undefined : validatePage(input);
-  if (action === 'publish' && fields) await assertLegacySlugAvailable(database, fields.slug, workspace.id);
   const revision = crypto.randomUUID();
 
-  await runTransaction(database, async (transaction) => {
+  return runTransaction(database, async (transaction): Promise<PageVersions> => {
     const [published, draft] = await Promise.all([
       transaction.get(workspace.published.ref),
       transaction.get(workspace.draft.ref),
     ]);
-    if (editorialVersion(published) !== editorialVersion(workspace.published)
-      || editorialVersion(draft) !== editorialVersion(workspace.draft)) {
-      throw new Error('This page changed after you opened it. Keep a copy of your edits, then reload the page before saving.');
+    const versions = workspaceVersions({ published, draft });
+    checkVersions(versions, workspaceVersions(workspace));
+
+    const previous = published.data();
+    if (!fields) {
+      if (previous?.status !== 'published') throw new Error('This page is already unpublished.');
+      transaction.update(published.ref, { status: 'draft' });
+      return { ...versions, published: editorialVersion({ ...previous, status: 'draft' }) };
     }
 
-    if (action === 'unpublish') {
-      if (published.data()?.status !== 'published') throw new Error('This page is already unpublished.');
-      transaction.update(published.ref, { status: 'draft', updatedAt: serverTimestamp() });
-      return;
-    }
-
-    if (!fields) return;
     // The encoded document preserves nested lists without hitting Firestore's map and array depth limit.
     const saved = { ...fields, blocks: JSON.stringify(fields.blocks), revision, updatedAt: serverTimestamp() };
+    const draftVersion = editorialVersion({ ...draft.data(), ...saved });
     if (action === 'save') {
       transaction.set(draft.ref, saved, { merge: true });
-      return;
+      return { ...versions, draft: draftVersion };
     }
 
-    const aliases = existingAliases(published.data(), fields.slug);
+    await assertLegacySlugAvailable(database, fields.slug, workspace.id);
+    const aliases = existingAliases(previous, fields.slug);
     if (aliases.length > 30) throw new Error('This page already has 30 previous URLs. Keep its current slug when publishing.');
     const claims = [fields.slug, ...aliases].map((slug) => doc(database, 'page_slug_claims', slug));
     const mediaIds = [...new Set(fields.blocks.flatMap((block) => block.type === 'image' ? [block.mediaId] : []))];
@@ -118,14 +159,22 @@ export async function commitPage(database: Firestore, workspace: PageWorkspace, 
     if (usedSlugs.some((claim) => claim.exists() && claim.data().pageId !== workspace.id)) {
       throw new Error('This URL is already assigned to another information page.');
     }
-    if (media.some((snapshot) => snapshot.data()?.status !== 'published' || !snapshot.data()?.url)) {
-      throw new Error('Each image must exist in the published media library before you publish this page.');
+    if (media.some((snapshot) => snapshot.data()?.status !== 'published' || !httpsMediaUrl(snapshot.data()?.url))) {
+      throw new Error('Each image must exist in the published media library with a valid HTTPS URL before you publish this page.');
     }
 
     usedSlugs.forEach((claim) => {
       if (!claim.exists()) transaction.set(claim.ref, { pageId: workspace.id });
     });
-    transaction.set(published.ref, { ...saved, aliases, body: pagePlainText(fields.blocks), status: 'published' }, { merge: true });
+    const publicPage = {
+      id: workspace.id, title: fields.title, slug: fields.slug, aliases,
+      blocks: saved.blocks, body: pagePlainText(fields.blocks), status: 'published',
+    };
+    if (previous && !canMigratePageStatus(workspace.id, previous)) {
+      transaction.set(doc(database, 'page_publication_archives', workspace.id, 'versions', revision), previous);
+    }
+    transaction.set(published.ref, publicPage);
     transaction.set(draft.ref, saved, { merge: true });
+    return { published: editorialVersion(publicPage), draft: draftVersion };
   });
 }

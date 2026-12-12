@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { canMigratePageStatus } from '../../services/infoPages';
 import type { Firestore } from 'firebase/firestore';
 import {
   findLegacyContent, migrateLegacyContent, migrationBatchSize, type LegacyRecord,
@@ -38,7 +40,7 @@ export default function LegacyContentMigration({ database }: { database: Firesto
       const reviewed = new Set([...updated, ...skipped]);
       setRecords((items) => items?.filter((record) => !reviewed.has(record.ref.path)));
       setChoices({});
-      setResult(`${updated.length} updated. ${skipped.length} changed or missing since review.${skipped.length ? ' Scan again to review changed records.' : ''}`);
+      setResult(`${updated.length} updated. ${skipped.length} skipped since review.${skipped.length ? ' Scan again to review changed records.' : ''}`);
     } catch {
       setError('Unable to confirm the migration. Scan again to verify the database before retrying.');
     } finally {
@@ -60,6 +62,7 @@ export default function LegacyContentMigration({ database }: { database: Firesto
               <ul className="mt-3 max-h-96 space-y-3 overflow-auto">
                 {records.map((record) => {
                   const path = record.ref.path;
+                  const needsEditor = record.ref.parent.id === 'pages' && !canMigratePageStatus(record.id, record.data());
                   return (
                     <li key={path} className="rounded border border-ink/15 p-3 text-sm">
                       <label className="flex flex-wrap items-center justify-between gap-2">
@@ -69,10 +72,13 @@ export default function LegacyContentMigration({ database }: { database: Firesto
                           setChoices((current) => ({ ...current, [path]: value }));
                         }}>
                           <option value="">Leave unchanged</option>
-                          <option value="published">Published</option>
+                          <option value="published" disabled={needsEditor}>Published</option>
                           <option value="draft">Draft</option>
                         </select>
                       </label>
+                      {needsEditor && <Link className="mt-2 inline-block text-burgundy underline" to={`/admin/pages/edit/${encodeURIComponent(record.id)}`}>
+                        Review and publish in the page editor
+                      </Link>}
                       <details className="mt-2">
                         <summary className="cursor-pointer">Inspect record</summary>
                         <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all text-xs">
