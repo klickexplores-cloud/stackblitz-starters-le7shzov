@@ -17,9 +17,9 @@ export default function Home() {
       {!sections.length ? (
         <StarterHomepageContent>
           <p className="bg-gold/20 px-4 py-2 text-center text-sm">Storefront preview. The homepage hasn’t been published yet.</p>
-          <div className="page-enter">{starterHomepage.sections.map(renderSection)}</div>
+          <div className="page-enter">{starterHomepage.sections.map((section) => renderSection(section))}</div>
         </StarterHomepageContent>
-      ) : live.length ? <div className="page-enter">{live.map(renderSection)}</div>
+      ) : live.length ? <div className="page-enter">{live.map((section) => renderSection(section))}</div>
         : <Empty title="Welcome" text="This store's homepage hasn't been published yet." />}
     </ContentStatus>
   );

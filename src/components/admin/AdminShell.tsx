@@ -12,7 +12,7 @@ const modules = [
   { label: 'Pages', icon: Files, path: '/admin/pages' },
   { label: 'Products', icon: Package, path: '/admin/products' },
   { label: 'Collections and Categories', icon: BadgePercent },
-  { label: 'Homepage Builder', icon: LayoutTemplate },
+  { label: 'Homepage Builder', icon: LayoutTemplate, path: '/admin/homepage' },
   { label: 'Media Library', icon: Images },
   { label: 'Navigation', icon: PanelTop },
   { label: 'Design and Branding', icon: Paintbrush },

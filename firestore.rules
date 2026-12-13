@@ -29,10 +29,127 @@ service cloud.firestore {
     match /{collectionName}/{documentId} {
       allow read: if isStorefrontCollection(collectionName) && resource.data.status == 'published';
       allow read: if isStorefrontCollection(collectionName) && isAdministrator();
-      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products'])
+      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products', 'homepage_sections'])
         && isAdministrator()
         && request.resource.data.status in ['draft', 'published'];
-      allow delete: if isStorefrontCollection(collectionName) && collectionName != 'products' && isAdministrator();
+      allow delete: if isStorefrontCollection(collectionName) && !(collectionName in ['products', 'homepage_sections']) && isAdministrator();
+    }
+
+    function homeText(value, max) {
+      return value is string && value.size() <= max;
+    }
+
+    function homeRef(value) {
+      return value is string && value.matches('^[A-Za-z0-9_.~:@+ -]{1,150}$') && !(value in ['.', '..']);
+    }
+
+    function homeLink(value) {
+      return homeText(value, 2048) && (
+        value == '' || value == '/'
+        || (value.matches('^(/[^/].*|https://[^/@?# ]+([/?#].*)?)$') && !value.matches('.*[\\s\\\\].*'))
+      );
+    }
+
+    function homeCta(config) {
+      return homeText(config.get('ctaLabel', ''), 100) && homeLink(config.get('ctaHref', ''));
+    }
+
+    function homeImage(config) {
+      let positions = ['', 'center', 'top', 'bottom', 'left', 'right'];
+      return homeRef(config.mediaId)
+        && [config.get('cropMobile', ''), config.get('cropDesktop', '')].toSet().hasOnly(positions)
+        && config.get('align', '') in ['', 'left', 'center', 'right']
+        && config.get('ratio', '') in ['', 'portrait', 'square', 'landscape'];
+    }
+
+    function homeCampaign(rows, i, aspect) {
+      let row = rows[i];
+      return row.keys().hasOnly(['mediaId', 'caption', 'ctaLabel', 'ctaHref', 'cropMobile', 'cropDesktop', 'align', 'ratio'])
+        && (aspect || !('ratio' in row)) && homeImage(row) && homeText(row.get('caption', ''), 2000) && homeCta(row);
+    }
+
+    function homeCampaigns(rows, aspect) {
+      let count = rows.size();
+      return rows is list && count > 0 && count <= (aspect ? 4 : 2)
+        && homeCampaign(rows, 0, aspect) && (count <= 1 || homeCampaign(rows, 1, aspect))
+        && (count <= 2 || homeCampaign(rows, 2, aspect)) && (count <= 3 || homeCampaign(rows, 3, aspect));
+    }
+
+    function homeIds(ids) {
+      let n = ids.size();
+      return ids is list && n > 0 && n <= 8 && ids.toSet().size() == n
+        && homeRef(ids[0]) && (n <= 1 || homeRef(ids[1])) && (n <= 2 || homeRef(ids[2]))
+        && (n <= 3 || homeRef(ids[3])) && (n <= 4 || homeRef(ids[4])) && (n <= 5 || homeRef(ids[5]))
+        && (n <= 6 || homeRef(ids[6])) && (n <= 7 || homeRef(ids[7]));
+    }
+
+    function validHomeProductRow(config) {
+      let source = config.get('source', 'all');
+      let limit = config.get('limit', 4);
+      return config.keys().hasOnly(['source', 'title', 'limit', 'productIds', 'categoryId', 'ctaLabel', 'ctaHref'])
+        && source in ['all', 'new', 'bestseller', 'featured', 'sale', 'category', 'manual']
+        && limit is int && limit >= 1 && limit <= 8 && homeText(config.get('title', ''), 150) && homeCta(config)
+        && (source == 'manual' ? homeIds(config.productIds) : !('productIds' in config))
+        && (source == 'category' ? homeRef(config.categoryId) : !('categoryId' in config));
+    }
+
+    function validHomeConfig(type, config) {
+      return config is map && (
+        (type == 'hero_split' && config.keys().hasOnly(['panels']) && homeCampaigns(config.panels, false))
+        || (type == 'editorial_tiles' && config.keys().hasOnly(['tiles']) && homeCampaigns(config.tiles, true))
+        || (type == 'product_row' && validHomeProductRow(config))
+        || (type == 'category_tiles' && config.keys().hasOnly(['title', 'categoryIds'])
+          && homeText(config.get('title', ''), 150) && homeIds(config.categoryIds))
+        || (type == 'promo_banner' && config.keys().hasOnly(['eyebrow', 'heading', 'text', 'mediaId', 'ctaLabel', 'ctaHref', 'cropMobile', 'cropDesktop', 'align'])
+          && homeText(config.get('eyebrow', ''), 150) && homeText(config.get('heading', ''), 150)
+          && homeText(config.get('text', ''), 2000) && homeImage(config) && homeCta(config))
+        || (type == 'brand_intro' && config.keys().hasOnly(['eyebrow', 'heading', 'body', 'mediaId', 'ctaLabel', 'ctaHref', 'cropMobile', 'cropDesktop', 'align', 'ratio'])
+          && homeText(config.get('eyebrow', ''), 150) && homeText(config.get('heading', ''), 150)
+          && homeText(config.get('body', ''), 2000) && homeImage(config) && homeCta(config))
+        || (type == 'newsletter' && config.keys().hasOnly(['heading', 'text'])
+          && homeText(config.get('heading', ''), 150) && homeText(config.get('text', ''), 2000))
+      );
+    }
+
+    function validHomeSection(sectionId) {
+      let section = request.resource.data;
+      return section.keys().hasOnly(['id', 'type', 'order', 'visible', 'status', 'config'])
+        && section.get('id', sectionId) == sectionId && section.visible is bool
+        && section.order is int && section.order >= 0 && section.order < 12
+        && section.status == 'published' && validHomeConfig(section.type, section.config);
+    }
+
+    function archivedHomeSection(sectionId) {
+      let draft = getAfter(/databases/$(database)/documents/homepage_drafts/main).data;
+      let path = /databases/$(database)/documents/homepage_archives/$(draft.revision);
+      return !exists(path) && getAfter(path).data.sections[sectionId] == resource.data;
+    }
+
+    match /homepage_sections/{sectionId} {
+      allow create: if isAdministrator() && (request.resource.data.status == 'draft' || validHomeSection(sectionId));
+      allow update: if isAdministrator() && (
+        (request.resource.data.status == 'draft' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+        || (validHomeSection(sectionId) && (
+          (!('status' in resource.data) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+          || archivedHomeSection(sectionId)
+        ))
+      );
+    }
+
+    match /homepage_drafts/main {
+      allow read: if isAdministrator();
+      allow create, update: if isAdministrator()
+        && request.resource.data.keys().hasOnly(['sections', 'revision', 'baseline', 'updatedAt'])
+        && request.resource.data.sections is list && request.resource.data.sections.size() <= 12
+        && request.resource.data.revision.matches('^[a-f0-9-]{36}$')
+        && request.resource.data.baseline.matches('^[a-f0-9]{64}$') && request.resource.data.updatedAt == request.time;
+    }
+
+    match /homepage_archives/{revision} {
+      allow read: if isAdministrator();
+      allow create: if isAdministrator() && revision.matches('^[a-f0-9-]{36}$')
+        && request.resource.data.keys().hasOnly(['sections', 'createdAt'])
+        && request.resource.data.sections is map && request.resource.data.createdAt == request.time;
     }
 
     function publicPageFields() {
