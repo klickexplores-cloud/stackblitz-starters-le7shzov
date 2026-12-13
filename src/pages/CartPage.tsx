@@ -7,7 +7,7 @@ import Img from '../components/common/Img';
 import { Empty } from '../components/common/ui';
 
 export default function CartPage() {
-  const { lines, subtotal, setQty, remove } = useCart();
+  const { lines, subtotal, setQty, setColour, remove } = useCart();
   const { settings, reads, retry } = useContent();
   useSeo({ title: 'Your cart' });
   const blocked = lines.some(({ issue }) => issue);
@@ -42,6 +42,19 @@ export default function CartPage() {
                   <button onClick={() => remove(l.key)} className="text-xs uppercase tracking-[0.14em] underline underline-offset-4 hover:text-burgundy">Remove</button>
                 </div>
                 {l.issue && <p role="status" className="mt-2 text-xs text-burgundy">{l.issue}</p>}
+                {!!l.colourChoices.length && <label className="mt-2 block text-xs">
+                  Change colour
+                  <select className="field mt-1" value={l.colourChoices.some(({ name }) => name === l.colour) ? l.colour : ''}
+                    onChange={(event) => setColour(l.key, event.target.value)}>
+                    <option value="" disabled>Choose a colour</option>
+                    {l.colourChoices.map(({ name, available }) => <option key={name} value={name} disabled={available < l.qty}>
+                      {name} · {available} available
+                    </option>)}
+                  </select>
+                  {!l.colourChoices.some(({ available }) => available >= l.qty) && <span className="mt-1 block text-ink/65">
+                    Reduce the quantity here or on another line to free up stock.
+                  </span>}
+                </label>}
                 {!l.issue && l.qty >= l.maxQty && <p className="mt-2 text-xs text-burgundy">Maximum available quantity.</p>}
               </div>
               <p className="col-span-2 text-sm font-medium sm:col-span-1 sm:text-right">{l.issue ? '—' : money(l.unit * l.qty)}</p>

@@ -548,4 +548,84 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       await server.close();
     }
   });
+  await t.test('legacy product withdrawal preserves over-limit content and any private draft', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null, ws: false } });
+    try {
+      const { commitProduct, loadProduct, loadProductAfterAction, ProductConflict } = await server.ssrLoadModule('/src/services/products.ts');
+      for (const [id, action, count] of [['legacy-five-specs', 'unpublish', 5], ['legacy-six-specs', 'archive', 6]]) {
+        const path = `products/${id}`;
+        const product = doc(admin, path);
+        const draftRef = doc(admin, 'product_drafts', id);
+        if (action === 'archive') {
+          const empty = await loadProduct(admin, id);
+          await commitProduct(admin, empty, 'save', { ...empty.fields, name: 'Private saved draft' });
+        }
+        const specs = Array.from({ length: count }, (_, index) => ({
+          mapValue: { fields: { label: { stringValue: `Specification ${index}` }, value: { stringValue: 'Legacy detail' } } },
+        }));
+        await fixture(path, { status: { stringValue: 'published' }, title: { stringValue: 'Legacy product' },
+          slug: { stringValue: id }, specs: { arrayValue: { values: specs } }, privateMemo: { stringValue: 'Original metadata' } });
+        const previous = (await getDoc(product)).data();
+        const draftBefore = (await getDoc(draftRef)).data();
+        const publicQuery = query(collection(guest, 'products'), where('status', '==', 'published'), where('slug', '==', id));
+        assert.equal((await getDocs(publicQuery)).size, 1);
+        await denied(updateDoc(doc(customer, path), { status: 'archived' }));
+        const workspace = await loadProduct(admin, id);
+        const revision = await commitProduct(admin, workspace, action, workspace.fields);
+        const updated = await loadProductAfterAction(admin, workspace, action, revision);
+        assert.deepEqual(updated.product.data(), { ...previous, status: action === 'archive' ? 'archived' : 'draft' });
+        assert.deepEqual(updated.draft.data(), draftBefore);
+        await denied(getDoc(doc(guest, path)));
+        assert.equal((await getDocs(publicQuery)).size, 0);
+        if (action === 'archive') {
+          const restore = await commitProduct(admin, updated, 'restore', updated.fields);
+          const restored = await loadProductAfterAction(admin, updated, 'restore', restore);
+          assert.deepEqual(restored.product.data(), { ...previous, status: 'draft' });
+          assert.deepEqual(restored.draft.data(), draftBefore);
+          await denied(getDoc(doc(guest, path)));
+          await assert.rejects(loadProductAfterAction(admin, workspace, action, revision), ProductConflict);
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test('legacy uppercase and underscore URL remains unchanged when editing and publishing', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null, ws: false } });
+    try {
+      const { commitProduct, loadProduct } = await server.ssrLoadModule('/src/services/products.ts');
+      const id = 'legacy-url-product';
+      const slug = 'Legacy_Suit-01';
+      await fixture(`products/${id}`, { status: { stringValue: 'published' }, slug: { stringValue: slug },
+        internalCost: { integerValue: '100' } });
+      const opened = await loadProduct(admin, id);
+      const fields = { ...opened.fields, name: 'Legacy suit', description: 'Edited description', categoryId: 'product-category',
+        price: 160, salePrice: 150, imageIds: ['product-front'], sizes: [{ label: 'L', stock: 7 }] };
+      const reason = { actor: 'approved', reason: 'Confirm legacy inventory' };
+      const saved = await commitProduct(admin, opened, 'save', fields, reason);
+      const draft = await loadProduct(admin, id, saved);
+      await assert.rejects(commitProduct(admin, draft, 'publish', { ...fields, slug: 'different-url' }, reason), /Keep the existing URL/);
+      await denied(setDoc(doc(admin, 'products', 'new-noncanonical-draft'), { status: 'draft', slug: 'New_Suit' }));
+      const duplicate = await loadProduct(admin, 'new-url-product');
+      await assert.rejects(commitProduct(admin, duplicate, 'publish', fields, reason), /lowercase/);
+      const published = await commitProduct(admin, draft, 'publish', fields, reason);
+      const live = (await getDoc(doc(guest, 'products', id))).data();
+      assert.equal(live.slug, slug);
+      assert.equal(live.id, id);
+      assert.equal(live.description, fields.description);
+      assert.equal(live.salePrice, 150);
+      assert.deepEqual(live.sizes, fields.sizes);
+      assert.equal(live.internalCost, undefined);
+      assert.equal((await getDoc(doc(admin, 'product_legacy', id))).data().internalCost, 100);
+      await denied(getDoc(doc(guest, 'products', id, 'stock_adjustments', published)));
+      await denied(getDoc(doc(guest, 'product_slug_claims', `~${slug}`)));
+      await denied(updateDoc(doc(admin, 'products', id), { slug: 'different-url' }));
+      await fixture('products/conflicting-legacy-url', { slug: { stringValue: slug }, status: { stringValue: 'draft' } });
+      await assert.rejects(commitProduct(admin, await loadProduct(admin, 'conflicting-legacy-url'), 'publish', fields, reason), /assigned to another product/);
+    } finally {
+      await server.close();
+    }
+  });
+
 });

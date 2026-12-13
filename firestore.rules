@@ -168,14 +168,26 @@ service cloud.firestore {
           validProductImage(rows[5])))))));
     }
 
+    function validNewProductSlug(slug) {
+      return slug.size() <= 100 && slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$');
+    }
+
+    function validLegacyProductSlug(slug) {
+      return slug.size() <= 1499 && slug.matches("^[A-Za-z0-9._~!$&'()+,;=:@*-]+$")
+        && !(slug in ['.', '..']);
+    }
+
+    function productSlugClaim(slug) {
+      return validNewProductSlug(slug) ? slug : '~' + slug;
+    }
+
     function validProductFields(productId, product) {
       let seo = product.get('seo', {});
       let price = product.get('price', 0);
       let sale = product.get('salePrice', null);
       return product.keys().hasOnly(['id', 'status', 'slug', 'name', 'description', 'categoryId', 'price',
           'salePrice', 'imageIds', 'sizes', 'colours', 'variantStock', 'specs', 'featured', 'bestSeller', 'isNew', 'seo', 'createdAt'])
-        && product.id == productId && product.slug is string && product.slug.size() <= 100
-        && product.slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$')
+        && product.id == productId && product.slug is string
         && product.name is string && product.name.size() > 0 && product.name.size() <= 150
         && product.description is string && product.description.size() <= 10000
         && product.categoryId is string && product.categoryId.matches('^[^/]{1,150}$')
@@ -224,10 +236,12 @@ service cloud.firestore {
       let draftPath = /databases/$(database)/documents/product_drafts/$(productId);
       let draft = getAfter(draftPath).data;
       let saved = get(draftPath).data;
-      let claim = /databases/$(database)/documents/product_slug_claims/$(after.slug);
+      let claimId = productSlugClaim(after.slug);
+      let claim = /databases/$(database)/documents/product_slug_claims/$(claimId);
       return after.status == 'published' && before.get('status', '') != 'archived'
         && validProductFields(productId, after)
-        && (before.get('slug', '') == '' || before.slug == after.slug)
+        && (before.get('slug', '') == '' ? validNewProductSlug(after.slug)
+          : before.slug == after.slug && validLegacyProductSlug(after.slug))
         && nextProductRevision(productId) && draft.archived == false
         && sameStock(after, saved.fields) && after.specs == saved.fields.get('specs', [])
         && getAfter(claim).data.productId == productId
@@ -236,14 +250,18 @@ service cloud.firestore {
 
     function hasProductArchive(productId) {
       let path = /databases/$(database)/documents/product_legacy/$(productId);
-      let slug = request.resource.data.slug;
-      let claim = /databases/$(database)/documents/product_slug_claims/$(slug);
+      let claimId = productSlugClaim(request.resource.data.slug);
+      let claim = /databases/$(database)/documents/product_slug_claims/$(claimId);
       return (exists(claim) && get(claim).data.productId == productId)
         || exists(path) || getAfter(path).data == resource.data;
     }
 
     match /products/{productId} {
-      allow create: if isAdministrator() && (request.resource.data.status == 'draft' || validProductPublication(productId, {}));
+      allow create: if isAdministrator() && (
+        (request.resource.data.status == 'draft' && (request.resource.data.get('slug', '') == ''
+          || validNewProductSlug(request.resource.data.slug)))
+        || validProductPublication(productId, {})
+      );
       allow update: if isAdministrator() && (
         (request.resource.data.status in ['draft', 'archived']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
@@ -303,10 +321,10 @@ service cloud.firestore {
         && request.resource.data.productId is string && validProductSlugClaim(slug, request.resource.data.productId);
     }
 
-    function validProductSlugClaim(slug, productId) {
+    function validProductSlugClaim(claimId, productId) {
       let path = /databases/$(database)/documents/products/$(productId);
       let published = getAfter(path).data;
-      return published.status == 'published' && published.slug == slug
+      return published.status == 'published' && productSlugClaim(published.slug) == claimId
         && (!exists(path) || published != get(path).data);
     }
 

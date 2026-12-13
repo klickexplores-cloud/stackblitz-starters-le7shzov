@@ -3,10 +3,11 @@ import { Link, useBeforeUnload, useBlocker, useLocation, useNavigate, useParams 
 import { useContent } from '../../context/ContentContext';
 import { effectivePrice, money, totalStock } from '../../lib/format';
 import { auth } from '../../lib/firebase';
-import { emptyProduct, productLimits, type ProductFields } from '../../lib/productContent';
+import { identifyInventory, inventoryPools } from '../../lib/editorInventory';
+import { emptyProduct, productFields, productLimits, type ProductFields } from '../../lib/productContent';
 import { stockFor } from '../../lib/productStock';
 import {
-  commitProduct, hasInventoryChange, loadProduct, loadStockHistory, ProductConflict, ProductPublicationPending, workspaceStatus,
+  commitProduct, hasInventoryChange, loadProduct, loadProductAfterAction, loadStockHistory, ProductConflict, ProductPublicationPending, workspaceStatus,
   type ProductAction, type ProductWorkspace,
 } from '../../services/products';
 import type { Product } from '../../types';
@@ -66,7 +67,7 @@ function ProductEditorSession({ id: routeId, create }: { id?: string; create: bo
   const [historyBusy, setHistoryBusy] = useState(false);
   const [redirect, setRedirect] = useState(false);
 
-  const dirty = !!workspace && (JSON.stringify(workspace.fields) !== JSON.stringify(fields) || (workspace.draft.data()?.stockReason ?? '') !== reason.trim());
+  const dirty = !!workspace && (JSON.stringify(workspace.fields) !== JSON.stringify(productFields(fields)) || (workspace.draft.data()?.stockReason ?? '') !== reason.trim());
   const locked = dirty || busy;
   const blocker = useBlocker(({ currentLocation, nextLocation }) => locked && currentLocation.pathname !== nextLocation.pathname);
   useBeforeUnload((event) => { if (locked) { event.preventDefault(); event.returnValue = ''; } });
@@ -84,7 +85,7 @@ function ProductEditorSession({ id: routeId, create }: { id?: string; create: bo
         setError('This product could not be found.');
         return;
       }
-      setFields(loaded.fields);
+      setFields(identifyInventory(loaded.fields));
       setWorkspace(loaded);
       setConflict(false);
       setReason(loaded.draft.data()?.stockReason ?? '');
@@ -144,10 +145,10 @@ function ProductEditorSession({ id: routeId, create }: { id?: string; create: bo
         archive: 'Product archived.', restore: 'Product restored as a draft.' }[action];
       setNotice(message);
       try {
-        const latest = await loadProduct(database, id, revision);
+        const latest = await loadProductAfterAction(database, workspace, action, revision);
         setWorkspace(latest);
         if (action === 'publish' || action === 'save') {
-          setFields(latest.fields);
+          setFields((current) => identifyInventory(latest.fields, current));
           setReason(latest.draft.data()?.stockReason ?? '');
         }
         if (create) setRedirect(true);
@@ -171,7 +172,11 @@ function ProductEditorSession({ id: routeId, create }: { id?: string; create: bo
 
   const status = workspaceStatus(workspace);
   const exists = workspace.product.exists() || workspace.draft.exists();
+  const before = productFields(workspace.product.data());
   const changesStock = hasInventoryChange(workspace.product.data(), fields);
+  const changesMapping = JSON.stringify(before.colours.map(({ name }) => name).sort())
+    !== JSON.stringify(fields.colours.map(({ name }) => name.trim()).sort());
+  const confirmInventory = changesStock || changesMapping;
   const archived = status === 'Archived';
   return <div className="space-y-5">
     <Link className="text-sm font-medium text-burgundy" to="/admin/products">← All products</Link>
@@ -272,12 +277,22 @@ function ProductEditorSession({ id: routeId, create }: { id?: string; create: bo
     {blocker.state === 'blocked' ? <AdminConfirm title="Leave the product editor?" body="Unsaved product or stock changes will be lost."
       action="Leave editor" disabled={busy} confirm={() => blocker.proceed()} cancel={() => blocker.reset()} />
       : selected && <AdminConfirm title={`${labels[selected]} this product?`}
-        body={selected === 'publish' ? changesStock
-          ? `Publish this listing and set the storefront inventory to ${totalStock(fields)} units? Check the variant counts and adjustment reason before confirming.`
+        body={selected === 'publish' ? confirmInventory
+          ? 'Confirm the inventory and variant changes below before publishing.'
           : 'The saved product details and images will become visible on the storefront.'
           : selected === 'restore' ? 'The product will return as a private draft. Publish it separately when it is ready.'
             : 'The product will be hidden from the storefront. Its data and inventory remain available to administrators.'}
-        action={`Confirm ${labels[selected].toLowerCase()}`} confirm={() => void perform(selected)} cancel={() => setSelected(undefined)} />
+        action={`Confirm ${labels[selected].toLowerCase()}`} confirm={() => void perform(selected)} cancel={() => setSelected(undefined)}>
+          {selected === 'publish' && confirmInventory && <div className="mt-3 grid max-h-[42vh] grid-cols-2 gap-3 overflow-y-auto rounded-lg border border-ink/10 p-3 text-sm" aria-label="Before and after inventory">
+            {[before, fields].map((snapshot, index) => <div key={index} className="min-w-0 break-words">
+              <h3 className="font-semibold">{index ? 'After' : 'Before'} · {totalStock(snapshot)} units</h3>
+              <p className="my-1 text-xs">Colours: {snapshot.colours.map(({ name }) => name).join(', ') || 'None'}</p>
+              <ul className="space-y-1">{inventoryPools(snapshot).map(({ size, colour, stock }, i) => <li key={i}>
+                {size || 'Unnamed size'} · {colour || 'Shared'}: {Number.isFinite(stock) ? stock : 'Invalid quantity'}
+              </li>)}</ul>
+            </div>)}
+          </div>}
+        </AdminConfirm>
     }
   </div>;
 }

@@ -4,7 +4,7 @@ import {
 } from 'firebase/firestore';
 import type { Media } from '../types';
 import { mediaSrc } from '../lib/media';
-import { emptyProduct, productFields, validateProduct, type ProductFields } from '../lib/productContent';
+import { emptyProduct, productFields, productSlugClaim, validateProduct, type ProductFields } from '../lib/productContent';
 
 export type ProductAction = 'save' | 'publish' | 'unpublish' | 'archive' | 'restore';
 export interface ProductWorkspace {
@@ -16,7 +16,7 @@ export interface ProductWorkspace {
 export type ProductStatus = 'Published' | 'Draft' | 'Archived';
 
 function productStatus(product?: DocumentData, draft?: DocumentData): ProductStatus {
-  if (product?.status === 'archived' || draft?.archived === true) return 'Archived';
+  if (product?.status === 'archived' || (!product && draft?.archived === true)) return 'Archived';
   return product?.status === 'published' ? 'Published' : 'Draft';
 }
 
@@ -47,6 +47,18 @@ export async function loadProduct(database: Firestore, id: string, expectedRevis
   ]);
   if (expectedRevision && draft.data()?.revision !== expectedRevision) throw new ProductConflict();
   return workspace(id, product, draft);
+}
+
+export async function loadProductAfterAction(database: Firestore, opened: ProductWorkspace, action: ProductAction, revision: string) {
+  if (!opened.product.exists() || action === 'save' || action === 'publish') {
+    return loadProduct(database, opened.id, revision);
+  }
+  const result = await loadProduct(database, opened.id);
+  const expected = { ...opened.product.data(), status: statusAfter(action, workspaceStatus(opened)) };
+  if (version(result.product.data()) !== version(expected) || version(result.draft.data()) !== version(opened.draft.data())) {
+    throw new ProductConflict();
+  }
+  return result;
 }
 
 export async function listProducts(database: Firestore) {
@@ -102,7 +114,7 @@ export function stockSnapshot(value: DocumentData | undefined) {
 }
 
 export function hasInventoryChange(previous: DocumentData | undefined, fields: ProductFields) {
-  return version(stockSnapshot(previous)) !== version(stockSnapshot(fields));
+  return version(stockSnapshot(previous)) !== version(stockSnapshot(productFields(fields)));
 }
 
 function statusAfter(action: ProductAction, status: ProductStatus) {
@@ -117,7 +129,10 @@ async function assertSlugAvailable(database: Firestore, slug: string, id: string
 }
 
 export async function commitProduct(database: Firestore, opened: ProductWorkspace, action: ProductAction, input: ProductFields, adjustment?: { actor: string; reason: string }) {
-  const fields = action === 'save' || action === 'publish' ? validateProduct(input, action === 'publish') : undefined;
+  const oldSlug = opened.product.data()?.slug;
+  const fields = action === 'save' || action === 'publish'
+    ? validateProduct(input, action === 'publish', typeof oldSlug === 'string' ? oldSlug : undefined)
+    : undefined;
   if (fields && !opened.product.exists() && fields.createdAt === undefined) fields.createdAt = Date.now();
   const revision = crypto.randomUUID();
   if (action === 'publish' && fields) {
@@ -149,17 +164,14 @@ export async function commitProduct(database: Firestore, opened: ProductWorkspac
       if (!product.exists() && !draft.exists()) throw new Error('Save a draft before changing its status.');
       const nextStatus = statusAfter(action, status);
       if (product.exists()) transaction.update(product.ref, { status: nextStatus });
-      transaction.set(draft.ref, { fields: current.fields, archived: nextStatus === 'archived', revision, updatedAt: serverTimestamp() }, { merge: true });
+      else transaction.update(draft.ref, { archived: nextStatus === 'archived', revision, updatedAt: serverTimestamp() });
       return;
     }
 
     if (status === 'Archived') throw new Error('Restore the product before editing or publishing it.');
-    if (typeof previous?.slug === 'string' && previous.slug && fields.slug !== previous.slug) {
-      throw new Error('Keep the existing URL slug to preserve storefront links.');
-    }
     if (action === 'publish') {
       const mediaIds = new Set([...fields.imageIds, ...(fields.seo?.ogImageId ? [fields.seo.ogImageId] : [])]);
-      const claimRef = doc(database, 'product_slug_claims', fields.slug);
+      const claimRef = doc(database, 'product_slug_claims', productSlugClaim(fields.slug));
       const archiveRef = doc(database, 'product_legacy', opened.id);
       const [claim, category, archive, images] = await Promise.all([
         transaction.get(claimRef),

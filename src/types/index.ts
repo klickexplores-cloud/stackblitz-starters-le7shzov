@@ -96,6 +96,6 @@ export interface CartLine {
   productId: string;
   name?: string;
   size: string;
-  colour: string;
+  colour?: string;
   qty: number;
 }

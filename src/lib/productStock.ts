@@ -15,9 +15,18 @@ export function sharesStock(product: StockProduct, size: string) {
   return !product.variantStock?.some((option) => option.size === size);
 }
 
-export function remainingFor(lines: CartLine[], product: Product, size: string, colour: string, exclude?: string) {
+export function needsCartColour(product: StockProduct, size: string, colour?: string) {
+  return !sharesStock(product, size) && !product.colours.some(({ name }) => name === colour);
+}
+
+export function cartStockFor(product: StockProduct, size: string, colour?: string) {
+  if (needsCartColour(product, size, colour)) return 0;
+  return stockFor(product, size, colour || undefined);
+}
+
+export function remainingFor(lines: CartLine[], product: Product, size: string, colour?: string, exclude?: string) {
   const used = lines.reduce((count, line) => count + (line.key !== exclude && line.productId === product.id
     && line.size === size && (sharesStock(product, size) || line.colour === colour)
-    && stockFor(product, size, line.colour) > 0 ? line.qty : 0), 0);
-  return Math.max(0, stockFor(product, size, colour) - used);
+    && cartStockFor(product, size, line.colour) > 0 ? line.qty : 0), 0);
+  return Math.max(0, cartStockFor(product, size, colour) - used);
 }
