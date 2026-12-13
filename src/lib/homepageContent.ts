@@ -1,4 +1,5 @@
-import type { HomepageSection, SectionType } from '../types';
+import { inCategory } from './catalog';
+import type { Category, HomepageSection, Product, SectionType } from '../types';
 import { sanitizeHref } from './infoContent';
 
 export const homepageTypes: Record<SectionType, string> = {
@@ -23,9 +24,14 @@ export function safeHomepageLink(value: unknown) {
 const asMap = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+function validSectionId(value: unknown): value is string {
+  return typeof value === 'string' && !!value && !value.includes('/') && value !== '.' && value !== '..'
+    && !/^__[\s\S]*__$/.test(value) && new TextEncoder().encode(value).length <= 1500;
+}
+
 export function readHomepageSection(value: unknown, strict = false): HomepageSection | undefined {
   const section = asMap(value);
-  if (typeof section.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(section.id)
+  if (!validSectionId(section.id)
     || typeof section.type !== 'string' || !Object.hasOwn(homepageTypes, section.type)) {
     if (strict) throw new Error('An unsupported section or section ID needs review before publication.');
     return;
@@ -124,5 +130,53 @@ export function homepageReferences(section: HomepageSection) {
     case 'product_row': return c.source === 'manual' ? { products: c.productIds as string[] }
       : c.source === 'category' ? { categories: [c.categoryId as string] } : {};
     default: return {};
+  }
+}
+
+export function homepageCategories(config: HomepageSection['config'], categories: Category[]) {
+  return (config.categoryIds as string[]).flatMap((id) => categories.find((category) =>
+    category.id === id && category.visible && typeof category.name === 'string' && !!category.name.trim()
+    && typeof category.slug === 'string' && !!category.slug) ?? []);
+}
+
+export function homepageProducts(config: HomepageSection['config'], products: Product[], categories: Category[]) {
+  const source = config.source;
+  const category = categories.find((item) => item.id === config.categoryId && item.visible);
+  const available = products.filter((item) => item.status === 'published'
+    && typeof item.name === 'string' && !!item.name.trim() && typeof item.slug === 'string' && !!item.slug
+    && Number.isFinite(item.price) && Array.isArray(item.imageIds)
+    && Array.isArray(item.sizes) && item.sizes.every((size) => size && typeof size.label === 'string'));
+  const matches = (product: Product) => {
+    switch (source) {
+      case 'new': return product.isNew;
+      case 'bestseller': return product.bestSeller;
+      case 'featured': return product.featured;
+      case 'sale': return product.salePrice != null;
+      case 'category': return category && inCategory(product, category);
+      default: return true;
+    }
+  };
+  return (source === 'manual'
+    ? (config.productIds as string[]).flatMap((id) => available.find((product) => product.id === id) ?? [])
+    : available.filter(matches).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))).slice(0, config.limit ?? 4);
+}
+
+export function canRenderHomepageSection(section: HomepageSection, products: Product[], categories: Category[], hasImage: (id: string) => boolean) {
+  const value = readHomepageSection(section);
+  if (!value?.visible || value.status !== 'published') return false;
+  const config = value.config;
+  const text = (...fields: unknown[]) => fields.some((field) => typeof field === 'string' && !!field.trim());
+  switch (value.type) {
+    case 'product_row': return homepageProducts(config, products, categories).length > 0;
+    case 'category_tiles': return homepageCategories(config, categories).length > 0;
+    case 'hero_split':
+    case 'editorial_tiles': {
+      const panels: HomepageSection['config'][] = value.type === 'hero_split' ? config.panels : config.tiles;
+      return panels.some((panel) => text(panel.caption, panel.ctaLabel) || hasImage(panel.mediaId));
+    }
+    case 'promo_banner':
+    case 'brand_intro':
+      return text(config.heading, config.text, config.body, config.ctaLabel) || hasImage(config.mediaId);
+    case 'newsletter': return text(config.heading, config.text);
   }
 }

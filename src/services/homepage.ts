@@ -1,10 +1,10 @@
 import {
-  collection, doc, getDocFromServer, getDocsFromServer, runTransaction, serverTimestamp,
+  collection, doc, getDocFromServer, getDocsFromServer, query, runTransaction, serverTimestamp, where,
   type DocumentData, type Firestore,
 } from 'firebase/firestore';
-import { homepageLimit, homepageReferences, readHomepageSection } from '../lib/homepageContent';
-import { mediaSrc } from '../lib/media';
-import type { HomepageSection, Media } from '../types';
+import { canRenderHomepageSection, homepageLimit, homepageProducts, homepageReferences, readHomepageSection } from '../lib/homepageContent';
+import { canUseHomepageMedia } from '../lib/homepageMedia';
+import type { Category, HomepageSection, Product } from '../types';
 
 type Records = Map<string, DocumentData>;
 const draftPath = 'homepage_drafts/main';
@@ -109,13 +109,37 @@ export async function commitHomepage(database: Firestore, opened: HomepageWorksp
       ]);
       if (stable(draft.data()) !== stable(opened.draft)
         || previousReads.some((snapshot) => stable(snapshot.data()) !== stable(current.get(snapshot.id)))) throw new HomepageConflict();
+      const categories: Category[] = [];
+      const products = new Map<string, Product>();
+      const images = new Set<string>();
       for (const snapshot of linked) {
         const value = snapshot.data();
         const group = references.get(snapshot.ref.path);
         if (value?.status !== 'published' || (group === 'categories' && value.visible !== true)
-          || (group === 'media' && !mediaSrc(value as Media))) {
-          throw new Error(`Review ${snapshot.ref.path}. Choose a published reference with valid content.`);
+          || (group === 'media' && !canUseHomepageMedia(snapshot.id, value.url))) {
+          throw new Error(`Review ${snapshot.ref.path}. Choose a published reference with valid content. Images need HTTPS or approved starter artwork.`);
         }
+        if (group === 'products') products.set(snapshot.id, { ...value, id: snapshot.id } as Product);
+        if (group === 'categories') categories.push({ ...value, id: snapshot.id } as Category);
+        if (group === 'media') images.add(snapshot.id);
+      }
+      const renderable = () => published.some((section) =>
+        canRenderHomepageSection(section, [...products.values()], categories, (id) => images.has(id)));
+      if (publish && !renderable()) {
+        const dynamicRows = published.filter((section) =>
+          section.visible && section.type === 'product_row' && section.config.source !== 'manual');
+        if (dynamicRows.length) {
+          // The web SDK cannot query in a transaction. Re-read matching witnesses in the
+          // transaction so withdrawing the last eligible product prevents this commit.
+          const catalogue = await getDocsFromServer(query(collection(database, 'products'), where('status', '==', 'published')));
+          const candidates = catalogue.docs.map((item) => ({ ...item.data(), id: item.id } as Product));
+          const witnesses = new Set(dynamicRows.flatMap((row) => homepageProducts(row.config, candidates, categories).map(({ id }) => id)));
+          const confirmed = await Promise.all([...witnesses].map((id) => transaction.get(doc(database, 'products', id))));
+          for (const snapshot of confirmed) {
+            if (snapshot.data()?.status === 'published') products.set(snapshot.id, { ...snapshot.data(), id: snapshot.id } as Product);
+          }
+        }
+        if (!renderable()) throw new Error('Keep at least one visible section with content visitors can see. Check product and category availability.');
       }
       const archived = Object.fromEntries(previous);
       if (previous.size) transaction.set(doc(database, 'homepage_archives', revision), { sections: archived, createdAt: serverTimestamp() });

@@ -647,19 +647,19 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       await denied(setDoc(doc(customer, draftPath), { sections: [] }));
       const previous = await getDocs(publicQuery);
       const starterIds = new Set(previous.docs.map(({ id }) => id));
-      await fixture('homepage_sections/legacy-home-test', {
-        id: { stringValue: 'legacy-home-test' }, type: { stringValue: 'newsletter' },
+      await fixture('homepage_sections/legacy.home-test', {
+        id: { stringValue: 'legacy.home-test' }, type: { stringValue: 'newsletter' },
         order: { integerValue: '10' }, visible: { booleanValue: true }, status: { stringValue: 'published' },
         config: { mapValue: { fields: { heading: { stringValue: 'Old newsletter' }, editorNote: { stringValue: 'private note' } } } },
       });
       // The fixture represents a document created before the new publication allowlists.
       const workspace = await loadHomepage(admin);
       const other = await loadHomepage(secondAdmin);
-      const legacy = workspace.sections.find(({ id }) => id === 'legacy-home-test');
+      const legacy = workspace.sections.find(({ id }) => id === 'legacy.home-test');
       assert.ok(legacy);
       const use = (id, type, config) => ({ id, type, order: 0, visible: true, status: 'published', config });
       const next = [
-        use('legacy-home-test', 'newsletter', { heading: 'New newsletter', text: 'Join us', privateNotes: 'private fields must be stripped' }),
+        use('legacy.home-test', 'newsletter', { heading: 'New newsletter', text: 'Join us', privateNotes: 'private fields must be stripped' }),
         use('home-row', 'product_row', { title: 'Curated picks', source: 'manual', productIds: ['product-limit-test', 'product-admin-test'],
           limit: 4, ctaLabel: 'Shop', ctaHref: '/shop' }),
         ...workspace.sections.filter(({ id }) => starterIds.has(id)).reverse(),
@@ -667,7 +667,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const committed = await commitHomepage(admin, workspace, next, false);
       await denied(getDoc(doc(guest, draftPath)));
       await denied(getDocs(collection(customer, 'homepage_drafts')));
-      assert.equal((await getDoc(doc(guest, 'homepage_sections/legacy-home-test'))).data().config.heading, 'Old newsletter');
+      assert.equal((await getDoc(doc(guest, 'homepage_sections/legacy.home-test'))).data().config.heading, 'Old newsletter');
       await assert.rejects(commitHomepage(secondAdmin, other, next, false), HomepageConflict);
 
       const draft = await loadHomepage(admin, false, committed);
@@ -679,6 +679,18 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       ]) {
         await fixture('media/bad-home-media', { status: { stringValue: 'published' }, url: { integerValue: '42' } });
         await assert.rejects(commitHomepage(admin, draft, [...next, use('invalid-home-test', type, config)], true), error);
+      }
+      for (const [id, status, url] of [
+        ['relative-home-media', 'published', '/logo-color.png'],
+        ['http-home-media', 'published', 'http://example.test/banner.jpg'],
+        ['data-home-media', 'published', 'data:image/svg+xml,unsafe'],
+        ['js-home-media', 'published', 'javascript:alert(1)'],
+        ['invalid-home-media', 'published', 'https:///example.test/banner.jpg'],
+        ['unpublished-home-media', 'draft', 'https://example.test/banner.jpg'],
+      ]) {
+        await fixture(`media/${id}`, { status: { stringValue: status }, url: { stringValue: url } });
+        await assert.rejects(commitHomepage(admin, draft, [...next, use('invalid-home-test', 'promo_banner', { mediaId: id })], true),
+          /published reference with valid content/);
       }
       await assert.rejects(commitHomepage(admin, draft, next.map((row) => ({ ...row, visible: false })), true), /visible published/);
       await denied(setDoc(doc(admin, 'homepage_sections/unsafe-home-config'), use('unsafe-home-config', 'brand_intro',
@@ -693,7 +705,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
         unlisten = onSnapshot(publicQuery, { includeMetadataChanges: true }, (snapshot) => {
           if (snapshot.metadata.fromCache) return;
           ++snapshots;
-          const heading = snapshot.docs.find(({ id }) => id === 'legacy-home-test')?.data().config.heading;
+          const heading = snapshot.docs.find(({ id }) => id === 'legacy.home-test')?.data().config.heading;
           if (heading === 'New newsletter') {
             clearTimeout(timer);
             unlisten();
@@ -709,12 +721,12 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const live = await changed;
       assert.ok(snapshots > 0);
       assert.deepEqual(live.sort((a, b) => a.order - b.order).map(({ id }) => id), next.filter(({ status }) => status === 'published').map(({ id }) => id));
-      assert.deepEqual(live.find(({ id }) => id === 'legacy-home-test').config, { heading: 'New newsletter', text: 'Join us' });
+      assert.deepEqual(live.find(({ id }) => id === 'legacy.home-test').config, { heading: 'New newsletter', text: 'Join us' });
       assert.deepEqual(live.find(({ id }) => id === 'home-row').config.productIds, ['product-limit-test', 'product-admin-test']);
       await denied(getDoc(doc(guest, 'homepage_sections/s1')));
       assert.equal((await getDoc(doc(admin, 'homepage_sections/s1'))).data().type, 'hero_split');
       const archive = doc(admin, 'homepage_archives', revision);
-      assert.equal((await getDoc(archive)).data().sections['legacy-home-test'].config.editorNote, 'private note');
+      assert.equal((await getDoc(archive)).data().sections['legacy.home-test'].config.editorNote, 'private note');
       await denied(getDoc(doc(customer, 'homepage_archives', revision)));
       await denied(deleteDoc(archive));
       const reloaded = await loadHomepage(admin, false, revision);
@@ -735,6 +747,45 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       assert.equal(Object.keys((await getDoc(doc(admin, 'homepage_archives', finalRevision))).data().sections).length, 12);
       await assert.rejects(commitHomepage(admin, await loadHomepage(admin), [...max, use('too-many-sections', 'newsletter', {})], true), /up to 12/);
 
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test('homepage publication rejects an empty Featured Products layout and tracks real catalogue eligibility', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null, ws: false } });
+    try {
+      const { loadHomepage, commitHomepage } = await server.ssrLoadModule('/src/services/homepage.ts');
+      const { canRenderHomepageSection } = await server.ssrLoadModule('/src/lib/homepageContent.ts');
+      const productPath = 'products/featured-home-proof';
+      const proofId = 'featured-home-proof';
+      const featured = { id: 'featured-empty-check', order: 0, type: 'product_row', visible: true, status: 'published',
+        config: { source: 'featured', title: 'Featured Products', limit: 4 } };
+      const current = await loadHomepage(admin);
+      const draftRevision = await commitHomepage(admin, current, [featured], false);
+      const draft = await loadHomepage(admin, false, draftRevision);
+      const idsBefore = [...draft.records].filter(([, page]) => page.status === 'published').map(([id]) => id).sort();
+      const active = query(collection(guest, 'homepage_sections'), where('status', '==', 'published'));
+      const catalogue = query(collection(guest, 'products'), where('status', '==', 'published'));
+      await assert.rejects(commitHomepage(admin, draft, [featured], true), /content visitors can see/);
+      assert.deepEqual((await getDocs(active)).docs.map(({ id }) => id).sort(), idsBefore);
+      assert.equal((await loadHomepage(admin)).draft.revision, draftRevision);
+      await denied(getDoc(doc(guest, 'homepage_drafts/main')));
+      for (const initialStatus of ['archived', 'published']) {
+        await fixture(productPath, { status: { stringValue: initialStatus }, featured: { booleanValue: true },
+          name: { stringValue: 'Featured test product' }, slug: { stringValue: proofId }, price: { integerValue: '100' },
+          sizes: { arrayValue: { values: [] } }, imageIds: { arrayValue: { values: [] } } });
+        if (initialStatus === 'archived') await assert.rejects(commitHomepage(admin, draft, [featured], true), /content visitors can see/);
+      }
+      await commitHomepage(admin, draft, [featured], true);
+      const [live] = (await getDocs(active)).docs.map((item) => item.data());
+      assert.equal(live.id, featured.id);
+      const visibleProducts = async () => (await getDocs(catalogue)).docs.map((item) => ({ ...item.data(), id: item.id }));
+      assert.equal(canRenderHomepageSection(live, await visibleProducts(), [], () => false), true);
+      await updateDoc(doc(admin, productPath), { status: 'draft' });
+      assert.equal(canRenderHomepageSection(live, await visibleProducts(), [], () => false), false);
+      await updateDoc(doc(admin, productPath), { status: 'archived' });
+      assert.equal(canRenderHomepageSection(live, await visibleProducts(), [], () => false), false);
     } finally {
       await server.close();
     }

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useContent } from '../../context/ContentContext';
 import { alignments, maxEditorialPanels, positions, productSources, ratios } from '../../lib/homepageContent';
-import { mediaSrc } from '../../lib/media';
+import { canUseHomepageMedia } from '../../lib/homepageMedia';
 import type { HomepageSection } from '../../types';
 import Img from '../common/Img';
 import { adminButton, adminInput } from './AdminShell';
@@ -40,7 +40,7 @@ function Setting({ label, value, options, change }: {
 
 function ImageFields({ config, change, aspect }: { config: Config; change: Change; aspect?: boolean }) {
   const { media } = useContent();
-  const options = Object.values(media).filter((item) => mediaSrc(item));
+  const options = Object.values(media).filter(({ id, url }) => canUseHomepageMedia(id, url));
   return <div className="space-y-3">
     <div className="flex items-end gap-3">
       {config.mediaId && <Img mediaId={config.mediaId} width={160} className="h-16 w-16 shrink-0 rounded object-cover" />}

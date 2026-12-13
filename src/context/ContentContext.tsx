@@ -69,6 +69,7 @@ export function StarterHomepageContent({ children }: { children: ReactNode }) {
     <ContentCtx.Provider value={{
       ...content,
       categories,
+      media,
       img: (id, width) => id ? mediaSrc(media[id], width) : undefined,
       alt: (id) => id ? media[id]?.alt ?? '' : '',
     }}>

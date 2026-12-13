@@ -1,4 +1,4 @@
-import { Link } from 'react-router-dom';
+import PreviewLink from '../common/PreviewLink';
 import type { Product } from '../../types';
 import { discountPct, effectivePrice, inStock, isOnSale, money } from '../../lib/format';
 import Img from '../common/Img';
@@ -8,7 +8,7 @@ export default function ProductCard({ p, eager }: { p: Product; eager?: boolean 
   const sold = !inStock(p);
   const sale = isOnSale(p);
   return (
-    <Link to={`/products/${p.slug}`} className="group block" aria-label={p.name}>
+    <PreviewLink to={`/products/${p.slug}`} className="group block" aria-label={p.name}>
       <div className="relative aspect-[4/5] overflow-hidden bg-soft">
         <Img mediaId={p.imageIds[0]} width={700} eager={eager} sizes="(min-width:1024px) 25vw, 50vw"
              className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${p.imageIds[1] ? 'group-hover:opacity-0' : ''} ${sold ? 'opacity-60' : ''}`} />
@@ -34,6 +34,6 @@ export default function ProductCard({ p, eager }: { p: Product; eager?: boolean 
           {sale && <span className="text-[11px] text-ink/45">-{discountPct(p)}%</span>}
         </p>
       </div>
-    </Link>
+    </PreviewLink>
   );
 }
