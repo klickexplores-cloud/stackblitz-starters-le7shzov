@@ -29,14 +29,175 @@ service cloud.firestore {
     match /{collectionName}/{documentId} {
       allow read: if isStorefrontCollection(collectionName) && resource.data.status == 'published';
       allow read: if isStorefrontCollection(collectionName) && isAdministrator();
-      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products', 'homepage_sections'])
+      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products', 'homepage_sections', 'site_settings'])
         && isAdministrator()
         && request.resource.data.status in ['draft', 'published'];
-      allow delete: if isStorefrontCollection(collectionName) && !(collectionName in ['products', 'homepage_sections']) && isAdministrator();
+      allow delete: if isStorefrontCollection(collectionName) && !(collectionName in ['products', 'homepage_sections', 'site_settings']) && isAdministrator();
     }
 
     function homeText(value, max) {
       return value is string && value.size() <= max;
+    }
+
+    function settingsLink(value, navigation) {
+      return value is map
+        && value.keys().hasOnly(navigation ? ['label', 'href', 'hidden', 'mobile', 'desktop', 'dropdown'] : ['label', 'href', 'hidden'])
+        && value.label is string && value.label.size() <= 48 && value.label.size() > 0
+        && (value.href == '/' || value.href is string && value.href.matches('^/(collections/)?[A-Za-z0-9][A-Za-z0-9_-]{0,119}$'))
+        && !(value.href.lower() in ['/admin', '/checkout'])
+        && value.get('hidden', false) is bool && (!navigation ||
+          (value.get('mobile', true) is bool && value.get('desktop', true) is bool && value.get('dropdown', 'collections') == 'collections'));
+    }
+
+    function settingsLinks(value, navigation) {
+      return value is list && value.size() <= 6
+        && (value.size() < 1 || settingsLink(value[0], navigation))
+        && (value.size() < 2 || settingsLink(value[1], navigation))
+        && (value.size() < 3 || settingsLink(value[2], navigation))
+        && (value.size() < 4 || settingsLink(value[3], navigation))
+        && (value.size() < 5 || settingsLink(value[4], navigation))
+        && (value.size() < 6 || settingsLink(value[5], navigation));
+    }
+
+    function settingsPhone(value, prefix) {
+      // Separate Ghana from the other country-code prefixes to keep one Rules regex.
+      return value is string && (value == '' || value.matches('^' + prefix
+        + '(233[1-9][0-9]{8}|[134-9][0-9]{7,14}|2[0-24-9][0-9]{6,13}|23[0-24-9][0-9]{5,12})$'));
+    }
+
+    function settingsContact(value) {
+      return value is map && value.keys().hasOnly(['email', 'phone', 'whatsapp', 'address', 'hours'])
+        && homeText(value.get('email', ''), 254)
+        && (value.get('email', '') == '' || value.email.matches('^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$'))
+        && settingsPhone(value.get('phone', ''), '[+]') && settingsPhone(value.get('whatsapp', ''), '')
+        && homeText(value.get('address', ''), 300) && homeText(value.get('hours', ''), 150);
+    }
+
+    function settingsSocial(value) {
+      return value is map && value.keys().hasOnly(['instagram', 'facebook', 'tiktok'])
+        && (!('instagram' in value) || homeText(value.instagram, 1200) && value.instagram.matches('(?i)^https://(www[.])?instagram[.]com([/?#][^\\s\\\\]*)?$'))
+        && (!('facebook' in value) || homeText(value.facebook, 1200) && value.facebook.matches('(?i)^https://(www[.])?(facebook|fb)[.]com([/?#][^\\s\\\\]*)?$'))
+        && (!('tiktok' in value) || homeText(value.tiktok, 1200) && value.tiktok.matches('(?i)^https://(www[.]|vm[.])?tiktok[.]com([/?#][^\\s\\\\]*)?$'));
+    }
+
+    function settingsColor(value) {
+      return value is string && value.matches('^#?[0-9A-Fa-f]{6}$');
+    }
+
+    function settingsTheme(value) {
+      return value is map && value.keys().hasOnly(['burgundy', 'cream', 'gold', 'heading', 'body', 'buttons'])
+        && (!('burgundy' in value) || settingsColor(value.burgundy))
+        && (!('cream' in value) || settingsColor(value.cream))
+        && (!('gold' in value) || settingsColor(value.gold))
+        && value.get('heading', 'signature') in ['signature', 'classic']
+        && value.get('body', 'signature') in ['signature', 'system']
+        && value.get('buttons', 'signature') in ['signature', 'soft', 'square'];
+    }
+
+    function settingsFooter(value) {
+      let order = value.get('order', ['shop', 'help', 'contact']);
+      let headings = value.get('headings', {});
+      return value.keys().hasOnly(['order', 'headings', 'shopLinks', 'helpLinks', 'copyright', 'newsletter'])
+        && order is list && order.size() == 3 && order.toSet().hasAll(['shop', 'help', 'contact'])
+        && headings.keys().hasOnly(['shop', 'help', 'contact'])
+        && homeText(headings.get('shop', ''), 60) && homeText(headings.get('help', ''), 60)
+        && homeText(headings.get('contact', ''), 60) && homeText(value.get('copyright', ''), 150)
+        && value.get('newsletter', false) is bool
+        && settingsLinks(value.get('helpLinks', []), false);
+    }
+
+    function settingsImage(id) {
+      let image = getAfter(/databases/$(database)/documents/media/$(id)).data;
+      return image.status == 'published' && homeText(image.url, 1200)
+        && image.url.matches('(?i)^https://[^/@?#\\s\\\\]+/[^?#\\s\\\\]*[.](png|jpe?g|webp|avif|gif|ico)([?#][^\\s\\\\]*)?$');
+    }
+
+    function settingsMedia(value) {
+      return value.keys().hasOnly(['primary', 'reversed', 'favicon'])
+        && (!('primary' in value) || homeRef(value.primary) && settingsImage(value.primary))
+        && (!('reversed' in value) || homeRef(value.reversed) && settingsImage(value.reversed))
+        && (!('favicon' in value) || homeRef(value.favicon) && settingsImage(value.favicon));
+    }
+
+    function settingsNotices(value) {
+      return value is list && value.size() <= 4
+        && (value.size() < 1 || homeText(value[0], 150))
+        && (value.size() < 2 || homeText(value[1], 150))
+        && (value.size() < 3 || homeText(value[2], 150))
+        && (value.size() < 4 || homeText(value[3], 150));
+    }
+
+    function settingsBusiness(value) {
+      let whatsapp = value.get('whatsapp', {});
+      let threshold = value.get('freeDeliveryThreshold', 0);
+      return (threshold is int || threshold is float) && threshold >= 0 && threshold <= 1000000
+        && settingsNotices(value.get('announcement', [])) && settingsContact(value.get('contact', {}))
+        && settingsSocial(value.get('social', {})) && whatsapp.keys().hasOnly(['visible', 'message'])
+        && whatsapp.get('visible', true) is bool && whatsapp.get('message', 'enquiry') in ['enquiry', 'styling', 'order'];
+    }
+
+    function validSettings(value) {
+      return value.keys().hasOnly(['status', 'brandName', 'tagline', 'logoUrl', 'brandMedia', 'announcement',
+          'contact', 'social', 'navigation', 'mobileCollections', 'footer', 'whatsapp', 'currency', 'freeDeliveryThreshold', 'theme'])
+        && value.status == 'published' && value.get('currency', 'GHS') == 'GHS'
+        && homeText(value.get('brandName', ''), 100) && homeText(value.get('tagline', ''), 200)
+        && (!('logoUrl' in value) || value.logoUrl == '/logo-color.png' || homeLink(value.logoUrl) && value.logoUrl.matches('^https://.*$'))
+        && value.get('mobileCollections', true) is bool && settingsTheme(value.get('theme', {}))
+        && settingsMedia(value.get('brandMedia', {})) && settingsBusiness(value);
+    }
+
+    function initialSettings(value) {
+      return !value.keys().hasAny(['footer', 'brandMedia', 'theme', 'whatsapp'])
+        && settingsLinks(value.get('navigation', []), true);
+    }
+
+    function settingsPublication(previous) {
+      let draft = getAfter(/databases/$(database)/documents/site_settings_drafts/main).data;
+      let revision = getAfter(/databases/$(database)/documents/site_settings_revisions/$(draft.revision)).data;
+      let shop = getAfter(/databases/$(database)/documents/site_settings_revisions/$(draft.revision)/footer/shop).data;
+      return shop.createdAt == request.time && shop.links == draft.settings.get('footer', {}).get('shopLinks', [])
+        && draft.get('publishing', false) == true && draft.updatedAt == request.time && revision.createdAt == request.time
+        && revision.previous == previous && revision.fields == draft.settings
+        && request.resource.data.diff(draft.settings).affectedKeys().hasOnly(['status']);
+    }
+
+    match /site_settings/{id} {
+      allow create: if isAdministrator() && (request.resource.data.status == 'draft' || id == 'main'
+        && validSettings(request.resource.data)
+        && (initialSettings(request.resource.data) || settingsPublication(null)));
+      allow update: if isAdministrator() && (
+        (request.resource.data.status == 'draft' && (resource.data.get('status', 'draft') == 'draft'
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])))
+        || (id == 'main' && validSettings(request.resource.data)
+          && settingsPublication(resource.data)));
+    }
+
+    match /site_settings_drafts/main {
+      allow read: if isAdministrator();
+      allow create, update: if isAdministrator()
+        && request.resource.data.keys().hasOnly(['settings', 'revision', 'updatedAt', 'publishing'])
+        && request.resource.data.settings is map
+        // The atomic publication writes share validation to respect the Rules expression budget.
+        && request.resource.data.get('publishing', false) is bool
+        && (!request.resource.data.get('publishing', false)
+          || settingsLinks(request.resource.data.settings.get('navigation', []), true))
+        && request.resource.data.revision.matches('^[a-f0-9-]{36}$')
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    match /site_settings_revisions/{revision} {
+      allow read: if isAdministrator();
+      allow create: if isAdministrator() && revision.matches('^[a-f0-9-]{36}$')
+        && request.resource.data.keys().hasOnly(['previous', 'fields', 'createdAt'])
+        && request.resource.data.fields is map && request.resource.data.createdAt == request.time
+        && settingsFooter(request.resource.data.fields.get('footer', {}));
+    }
+
+    match /site_settings_revisions/{revision}/footer/shop {
+      allow read: if isAdministrator();
+      allow create: if isAdministrator() && revision.matches('^[a-f0-9-]{36}$')
+        && request.resource.data.keys().hasOnly(['links', 'createdAt'])
+        && settingsLinks(request.resource.data.links, false) && request.resource.data.createdAt == request.time;
     }
 
     function homeRef(value) {

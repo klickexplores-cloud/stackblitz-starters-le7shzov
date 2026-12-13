@@ -30,7 +30,7 @@ export async function migrateLegacyContent(database: Firestore, choices: Migrati
         skipped.push(record.ref.path);
         return;
       }
-      if (status === 'published' && (record.ref.parent.id === 'products'
+      if (status === 'published' && (record.ref.parent.id === 'products' || record.ref.parent.id === 'site_settings'
         || record.ref.parent.id === 'pages' && !canMigratePageStatus(record.id, snapshot.data()))) {
         skipped.push(record.ref.path);
         return;

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link, NavLink, Outlet, useOutletContext, useLocation } from 'react-router-dom';
 import {
   ArrowUpRight, BadgePercent, BookOpen, Files, Images, LayoutDashboard, LayoutTemplate,
-  LogOut, Mail, Menu, Package, Paintbrush, PanelTop, Settings, ShoppingBag, Users, X,
+  LogOut, Mail, Menu, Package, Settings, ShoppingBag, Users, X,
 } from 'lucide-react';
 import type { Firestore } from 'firebase/firestore';
 import Logo from '../layout/Logo';
@@ -14,12 +14,10 @@ const modules = [
   { label: 'Collections and Categories', icon: BadgePercent },
   { label: 'Homepage Builder', icon: LayoutTemplate, path: '/admin/homepage' },
   { label: 'Media Library', icon: Images },
-  { label: 'Navigation', icon: PanelTop },
-  { label: 'Design and Branding', icon: Paintbrush },
   { label: 'Orders', icon: ShoppingBag },
   { label: 'Customers', icon: Users },
   { label: 'Newsletter Subscribers', icon: Mail },
-  { label: 'Website Settings', icon: Settings },
+  { label: 'Website Settings', icon: Settings, path: '/admin/settings' },
 ];
 
 interface AdminContext {

@@ -4,7 +4,7 @@ import {
 } from 'firebase/firestore';
 import { db, firebaseRequested } from '../lib/firebase';
 import { demoState } from '../data/demoSeed';
-import { defaultSettings } from '../data/defaultSettings';
+import { siteSettings } from '../lib/siteSettings';
 import type { Category, ContentState, HomepageSection, InfoPage, Media, Product, SiteSettings } from '../types';
 
 export const contentKeys = ['settings', 'categories', 'products', 'sections', 'media', 'pages'] as const;
@@ -76,7 +76,7 @@ export function subscribeToContent(update: (key: ContentKey, state: ReadStatus, 
   const published = (path: string) => query(collection(database, path), where('status', '==', 'published'));
   // A filtered collection read returns an empty result when main is missing or a draft.
   watchCollection<Partial<SiteSettings> & { id: string }>('settings', published('site_settings'), (records) => ({
-    settings: { ...defaultSettings, ...records.find((record) => record.id === 'main') },
+    settings: siteSettings(records.find((record) => record.id === 'main')),
   }));
   watchCollection<Category>('categories', published('categories'), (categories) => ({ categories: categories.sort((a, b) => a.order - b.order) }));
   watchCollection<Product>('products', published('products'), (products) => ({ products }));
