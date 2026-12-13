@@ -81,7 +81,8 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       assert.equal((await getDocs(publicQuery)).size, 0);
       const value = path === 'pages' ? { status: 'published', title: 'Fixture', slug: publishedId }
         : path === 'homepage_sections' ? { id: publishedId, type: 'newsletter', config: { heading: 'Fixture' }, order: 0, visible: true, status: 'published' }
-          : { status: 'published', marker: 'preserve' };
+          : path === 'site_settings' ? { status: 'published', brandName: 'Preserved store' }
+            : { status: 'published', marker: 'preserve' };
       await setDoc(published, value);
       await setDoc(doc(admin, path, 'draft-fixture'), { status: 'draft' });
       await denied(setDoc(doc(admin, path, 'no-status'), { marker: 'invalid' }));
@@ -179,7 +180,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       await setDoc(doc(admin, 'homepage_sections/s1'), { status: 'draft', marker: 'concurrent' });
       assert.deepEqual(await initializeStarterContent(admin), { created: 117, skipped: 2 });
       assert.deepEqual(await initializeStarterContent(admin), { created: 0, skipped: 119 });
-      assert.equal((await getDoc(doc(admin, 'site_settings/main'))).data().marker, 'preserve');
+      assert.equal((await getDoc(doc(admin, 'site_settings/main'))).data().brandName, 'Preserved store');
       assert.equal((await getDoc(doc(admin, 'homepage_sections/s1'))).data().marker, 'concurrent');
       assert.equal((await getDocs(query(collection(guest, 'products'), where('status', '==', 'published')))).size, 0);
       await denied(getDoc(doc(guest, 'media/ex-burgundy-2pc-1')));
@@ -219,8 +220,8 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       await denied(findLegacyContent(customer));
       const audited = await findLegacyContent(admin);
       assert.deepEqual(new Set(audited.map(({ ref }) => ref.path)), new Set(ours.keys()));
-      const choices = audited.map((record) => ({ record, status: ['pages/about', 'products/ex-burgundy-2pc'].includes(record.ref.path) ? 'draft' : 'published' }));
-      const [first] = choices;
+      const choices = audited.map((record) => ({ record, status: ['site_settings/main', 'pages/about', 'products/ex-burgundy-2pc'].includes(record.ref.path) ? 'draft' : 'published' }));
+      const first = choices.find(({ record }) => record.ref.path === 'categories/suits');
       await assert.rejects(migrateLegacyContent(customer, choices), { code: 'invalid-argument' });
       await fixture(first.record.ref.path, fieldsOf({ ...ours.get(first.record.ref.path), note: 'edit after audit' }));
       const result = await migrateLegacyContent(admin, choices);
@@ -786,6 +787,85 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       assert.equal(canRenderHomepageSection(live, await visibleProducts(), [], () => false), false);
       await updateDoc(doc(admin, productPath), { status: 'archived' });
       assert.equal(canRenderHomepageSection(live, await visibleProducts(), [], () => false), false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  await t.test('settings publication stays private until confirmed, retains history and rejects concurrent or unauthorized changes', async () => {
+    const server = await createServer({ configFile: false, server: { middlewareMode: true, watch: null, ws: false } });
+    try {
+      const { loadSettings, commitSettings, SettingsConflict } = await server.ssrLoadModule('/src/services/siteSettings.ts');
+      const main = 'site_settings/main';
+      const draft = 'site_settings_drafts/main';
+      const revisionPath = 'site_settings_revisions';
+      await fixture(main, { status: { stringValue: 'published' }, brandName: { stringValue: 'Previous brand' }, internal: { stringValue: 'Legacy private note' } });
+      await denied(getDoc(doc(guest, draft)));
+      await denied(getDoc(doc(customer, draft)));
+      await denied(setDoc(doc(customer, main), { status: 'published', brandName: 'Unauthorized' }));
+      await denied(updateDoc(doc(admin, main), { internal: 'More private data' }));
+      const first = await loadSettings(admin);
+      const stale = await loadSettings(secondAdmin);
+      const value = { ...first.fields, brandName: 'New brand', navigation: [{ href: '/shop', label: 'Store' }] };
+      const saved = await commitSettings(admin, first, { ...value, editorialNote: 'Private draft note' }, false);
+      assert.equal((await getDoc(doc(guest, main))).data().brandName, 'Previous brand');
+      await denied(getDoc(doc(guest, draft)));
+      await assert.rejects(commitSettings(secondAdmin, stale, value, true), SettingsConflict);
+      for (const [patch, expected] of [
+        [{ navigation: [{ label: 'Unsafe', href: 'javascript:alert(1)' }] }, /approved destination/],
+        [{ navigation: [{ label: 'Missing', href: '/missing-policy-page' }] }, /published page/],
+        [{ theme: { burgundy: '#EEEEEE' } }, /contrast/],
+        [{ brandMedia: { primary: 'unsafe-brand-media' } }, /published HTTPS images/],
+        [{ brandMedia: { primary: 'missing-brand-media' } }, /published HTTPS images/],
+      ]) {
+        await fixture('media/unsafe-brand-media', { status: { stringValue: 'published' }, url: { stringValue: 'https://example.test/file.svg' } });
+        await assert.rejects(commitSettings(admin, saved, { ...value, ...patch }, true), expected);
+      }
+      assert.equal((await getDoc(doc(guest, main))).data().brandName, 'Previous brand');
+      await fixture('media/brand-image', { status: { stringValue: 'published' }, url: { stringValue: 'https://res.cloudinary.com/klick/image/upload/v1/brand.png' } });
+      await fixture('media/brand-reversed', { status: { stringValue: 'published' }, url: { stringValue: 'https://example.test/reversed.jpg' } });
+      await fixture('media/brand-favicon', { status: { stringValue: 'published' }, url: { stringValue: 'https://example.test/favicon.ico' } });
+      await fixture('media/brand-private-image', { status: { stringValue: 'draft' }, url: { stringValue: 'https://example.test/brand.png' } });
+      await assert.rejects(commitSettings(admin, saved, { ...value, brandMedia: { favicon: 'brand-private-image' } }, true), /published HTTPS images/);
+      const links = (count) => Array.from({ length: count }, (_, index) => ({ label: 'Link ' + index, href: '/shop', hidden: true }));
+      const valid = { ...value, brandMedia: { primary: 'brand-image', reversed: 'brand-reversed', favicon: 'brand-favicon' },
+        navigation: links(6).map((link) => ({ ...link, desktop: false, mobile: false })),
+        footer: { order: ['contact', 'shop', 'help'], shopLinks: links(6), helpLinks: links(6), newsletter: true },
+        whatsapp: { visible: true, message: 'styling' },
+        contact: { email: 'shop@example.test', phone: '+233 24 123 4567', whatsapp: '0241234567', address: 'Accra', hours: 'Mon–Sat' },
+        announcement: ['One', 'Two', 'Three', 'Four'], mobileCollections: false, freeDeliveryThreshold: 1500,
+        social: { instagram: 'https://www.instagram.com/shop', facebook: 'https://www.facebook.com/shop', tiktok: 'https://www.tiktok.com/@shop' },
+        theme: { burgundy: '#64243A', cream: '#EFE4D3', gold: '#D8A965', heading: 'classic', body: 'system', buttons: 'soft' },
+        editorialNote: 'Private draft note' };
+      const current = await commitSettings(admin, saved, valid, true);
+      const live = (await getDoc(doc(guest, main))).data();
+      assert.equal(live.brandName, 'New brand');
+      assert.equal(live.contact.whatsapp, '233241234567');
+      assert.equal(live.internal, undefined);
+      assert.equal(live.editorialNote, undefined);
+      assert.equal(live.revision, undefined);
+      const archive = revisionPath + '/' + current.draft.data().revision;
+      assert.equal((await getDoc(doc(admin, archive))).data().previous.internal, 'Legacy private note');
+      await denied(getDoc(doc(guest, archive)));
+      await denied(getDoc(doc(customer, archive)));
+      await denied(getDocs(collection(guest, revisionPath)));
+      await denied(updateDoc(doc(admin, archive), { previous: {} }));
+      for (const key of ['shopLinks', 'helpLinks']) {
+        const revision = crypto.randomUUID();
+        const next = { ...current.fields, footer: { ...current.fields.footer,
+          [key]: [{ label: 'Unsafe', href: '/shop', privateNote: 'Do not publish' }] } };
+        const batch = writeBatch(admin);
+        batch.set(doc(admin, draft), { settings: next, revision, publishing: true, updatedAt: serverTimestamp() });
+        batch.set(doc(admin, revisionPath, revision), { previous: live, fields: next, createdAt: serverTimestamp() });
+        batch.set(doc(admin, revisionPath, revision, 'footer', 'shop'), { links: next.footer.shopLinks, createdAt: serverTimestamp() });
+        batch.set(doc(admin, main), { ...next, status: 'published' });
+        await denied(batch.commit());
+        assert.deepEqual((await getDoc(doc(guest, main))).data(), live);
+      }
+      await fixture('administrators/second-admin', { role: { booleanValue: false } });
+      await denied(loadSettings(secondAdmin));
+      await denied(setDoc(doc(secondAdmin, draft), { settings: {}, revision: '00000000-0000-4000-a000-000000000000', updatedAt: serverTimestamp() }));
+      await denied(deleteDoc(doc(admin, main)));
     } finally {
       await server.close();
     }

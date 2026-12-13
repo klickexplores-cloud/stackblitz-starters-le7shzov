@@ -127,7 +127,7 @@ function BrandIntro({ c }: { c: Cfg }) {
   );
 }
 
-function Newsletter({ c, preview }: { c: Cfg; preview: boolean }) {
+export function Newsletter({ c, preview }: { c: Cfg; preview: boolean }) {
   const [email, setEmail] = useState('');
   const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
   const [err, setErr] = useState('');

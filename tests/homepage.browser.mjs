@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build, preview } from 'vite';
 import { setTimeout as sleep } from 'node:timers/promises';
-test('Homepage Builder and storefront publication regression in Chromium', { timeout: 120_000 }, async (t) => {
+test('Homepage Builder, Website Settings and storefront regressions in Chromium', { timeout: 120_000 }, async (t) => {
   const fixture = Date.now();
   const project = 'demo-klick-homepage-browser-' + fixture;
   const root='http://127.0.0.1:8181';
@@ -51,8 +51,14 @@ test('Homepage Builder and storefront publication regression in Chromium', { tim
     const [port]=(await fs.readFile(activePort,'utf8')).split('\n');
     const [tab]=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
     const ws=new WebSocket(tab.webSocketDebuggerUrl); await new Promise(resolve=>ws.addEventListener('open',resolve,{once:true}));
-    const callbacks=new Map();let key=0;
-    ws.addEventListener('message',({data})=>{const e=JSON.parse(data);if(e.id){callbacks.get(e.id)?.(e);callbacks.delete(e.id);}});
+    const callbacks=new Map();
+    const listeners=new Map();
+    let key=0;
+    ws.addEventListener('message',({data})=>{
+      const e=JSON.parse(data);
+      if(e.id){callbacks.get(e.id)?.(e);callbacks.delete(e.id);}
+      else listeners.get(e.method)?.(e.params);
+    });
     const cmd=(method,params={})=>new Promise((resolve,reject)=>{const id=++key;callbacks.set(id,({result,error})=>error?reject(error):resolve(result));ws.send(JSON.stringify({id,method,params}));});
     async function evaluate(expression){
       const reply=await cmd('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
@@ -61,7 +67,7 @@ test('Homepage Builder and storefront publication regression in Chromium', { tim
     }
     async function wait(expression,label){
       for(let i=0;i<135;i++){try{if(await evaluate(expression)) return;}catch(e){if(!String(e).includes('context'))throw e;}await sleep(100);}
-      throw Error(label+' | '+await evaluate("location.href+' | '+document.body?.innerText.slice(0,240)"));
+      throw Error(label+' | '+await evaluate(`location.href+' | '+document.querySelector('main')?.innerText.slice(0,500)`));
     }
     function text(value){return wait('document.body?.textContent.includes('+JSON.stringify(value)+')',value);}
     async function click(label){assert.ok(await evaluate(`(() => {const b=[...document.querySelectorAll('button')].find(x=>x.textContent.trim()===${JSON.stringify(label)}); if(!b||b.disabled)return false;b.click();return true;})()`),label);}
@@ -77,7 +83,7 @@ test('Homepage Builder and storefront publication regression in Chromium', { tim
       })()`), label);
     }
     await cmd('Page.enable');
-    return {cmd,field, metrics:width=>cmd('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false}), nav:path=>cmd('Page.navigate',{url:origin+path}),evaluate,wait,text,click,input,close:()=>ws.close()};
+    return {cmd,field,on:(method, handler)=>listeners.set(method,handler),metrics:width=>cmd('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false}), nav:path=>cmd('Page.navigate',{url:origin+path}),evaluate,wait,text,click,input,close:()=>ws.close()};
   }
   const browsers = [];
   t.after(async () => {
@@ -85,7 +91,7 @@ test('Homepage Builder and storefront publication regression in Chromium', { tim
       child.kill();
       await exited;
     }));
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
   });
   async function openBrowser(name) {
     const profile = join(directory, name);
@@ -242,4 +248,101 @@ test('Homepage Builder and storefront publication regression in Chromium', { tim
     await guest.text('Featured product fixture');
   }
   console.log('PASS guest sees branded fallback after unpublication or archival, with no draft text, and product row returns when restored.');
+  await t.test('settings are private until published and previews are responsive and read-only', async () => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJ1cAAAAASUVORK5CYII=';
+    const assetUrl = 'https://example.test/branding-image.png';
+    for (const profile of [editor, guest]) {
+      profile.on('Fetch.requestPaused', ({ requestId }) => void profile.cmd('Fetch.fulfillRequest', {
+        requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'image/png' }], body: png,
+      }));
+      await profile.cmd('Fetch.enable', { patterns: [{ urlPattern: assetUrl + '*' }] });
+    }
+    await put('media/settings-brand', asFields({ status: 'published', url: assetUrl, name: 'Brand fixture' }));
+    await put('pages/settings-policy', asFields({ status: 'published', title: 'Terms fixture', slug: 'terms', body: 'Public policy' }));
+    await put('site_settings/main', asFields({ status: 'published', brandName: 'Original store', tagline: 'Original tagline',
+      navigation: [{ label: 'Shop all', href: '/shop' }], currency: 'GHS' }));
+
+    await clickSelector(editor, 'nav a[href="/admin/settings"]');
+    await editor.wait("location.pathname === '/admin/settings' && !!document.querySelector('main label input[value=\"Original store\"]')", 'settings loaded');
+    await editor.field('Brand name', 'Reviewed store');
+    await editor.field('Primary logo', 'settings-brand');
+    await editor.field('Reversed logo', 'settings-brand');
+    await editor.field('Favicon', 'settings-brand');
+    await editor.field('Burgundy', '#EEEEEE');
+    await press(editor, 'Publish settings');
+    await press(editor, 'Confirm publish');
+    await editor.text('4.5:1 contrast');
+    await press(editor, 'Merlot');
+    await editor.field('Heading typography', 'classic');
+    await editor.field('Global button shape', 'soft');
+    await press(editor, 'Navigation');
+    await editor.field('Navigation link 1 label', 'Browse menswear');
+    await press(editor, 'Add link');
+    await editor.field('Navigation link 2 label', 'Published terms');
+    await editor.field('Navigation link 2 destination', '/terms');
+    await editor.evaluate("Array.from(document.querySelectorAll('fieldset input[type=checkbox]')).find(e=>e.parentNode.textContent.trim()==='Show collections in the mobile menu').click()");
+    await press(editor, 'Footer');
+    await editor.field('Help heading', 'Client services');
+    await editor.evaluate("Array.from(document.querySelectorAll('fieldset input[type=checkbox]')).find(e=>e.parentNode.textContent.trim()==='Show newsletter signup above the footer').click()");
+    await press(editor, 'Business details');
+    await editor.field('WhatsApp Business number', '0241234567');
+    await editor.field('WhatsApp preset message', 'styling');
+    await editor.field('Announcement 1', 'New season preview notice');
+    await press(editor, 'Save draft');
+    await editor.text('Draft saved. The storefront is unchanged.');
+    assert.equal((await fetch(endpoint + 'site_settings_drafts/main')).status, 403);
+    assert.equal((await fetch(endpoint + 'site_settings/main').then((response) => response.json())).fields.brandName.stringValue, 'Original store');
+
+    for (const [width, label] of [[390, 'Mobile preview'], [1440, 'Desktop preview']]) {
+      await editor.metrics(width);
+      await press(editor, label);
+      await editor.wait(`(() => {
+        const frame = document.querySelector('iframe');
+        const page = frame?.contentDocument;
+        return frame?.contentWindow.innerWidth === ${width} && page?.body?.textContent.includes('New season preview notice')
+          && page.documentElement.dataset.buttons === 'soft' && page.querySelector('form input')?.disabled
+          && page.querySelector('form button')?.disabled && !page.querySelector('a[href], script')
+          && document.documentElement.scrollWidth <= innerWidth;
+      })()`, 'read-only settings preview at ' + width);
+      if (width === 390) {
+        await editor.evaluate("document.querySelector('iframe').contentDocument.querySelector('button[aria-label=\"Open menu\"]').click()");
+        await editor.wait(`(() => {const d = document.querySelector('iframe').contentDocument.querySelector('[role=dialog]');
+          return d?.textContent.includes('Published terms') && !d.textContent.includes('Collections');})()`, 'custom mobile navigation');
+        await editor.evaluate("document.querySelector('iframe').contentDocument.querySelector('button[aria-label=\"Close menu\"]').click()");
+      }
+      await editor.evaluate("document.querySelector('iframe').contentDocument.querySelector('form').requestSubmit()");
+      assert.equal(await editor.evaluate("location.pathname"), '/admin/settings');
+    }
+
+    await press(editor, 'Publish settings');
+    await press(editor, 'Confirm publish');
+    await editor.text('Website settings published.');
+    await guest.text('New season preview notice');
+    await guest.wait(`document.querySelector('link[rel=icon]').href.startsWith(${JSON.stringify(assetUrl)})`, 'guest favicon updated');
+    const guestSettings = await guest.evaluate(`(() => {
+      return {
+        logo: document.querySelector('header img').src.startsWith(${JSON.stringify(assetUrl)}),
+        footer: document.querySelector('footer').textContent.includes('Client services'),
+        whatsapp: document.querySelector('a[aria-label="Chat with us on WhatsApp"]')?.href,
+      };
+    })()`);
+    assert.equal(guestSettings.logo, true);
+    assert.equal(guestSettings.footer, true);
+    assert.match(guestSettings.whatsapp, /^https:\/\/wa[.]me\/233241234567[?].*styling/);
+
+    await put('pages/settings-policy', asFields({ status: 'draft', title: 'Terms fixture', slug: 'terms', body: 'Now private' }));
+    await guest.wait("!document.querySelector('header a[href=\"/terms\"],footer a[href=\"/terms\"]')", 'unpublished terms hidden');
+    await put('media/settings-brand', asFields({ status: 'draft', url: assetUrl, name: 'Brand fixture' }));
+    await guest.wait("document.querySelector('link[rel=icon]').getAttribute('href') === '/favicon.png' && document.querySelector('header img').getAttribute('src') === '/logo-color.png' && document.querySelector('footer img').getAttribute('src') === '/logo-reversed.png'", 'bundled image and favicon fallbacks');
+
+    await press(editor, 'Reset brand defaults');
+    await press(editor, 'Reset branding');
+    await editor.text('reset in the editor');
+    const live = await fetch(endpoint + 'site_settings/main').then((response) => response.json());
+    assert.equal(live.fields.theme.mapValue.fields.burgundy.stringValue, '#64243A');
+    await press(editor, 'Discard changes');
+    await press(editor, 'Discard draft');
+    await editor.text('Draft reset to the last published settings.');
+  });
+
 });

@@ -63,7 +63,8 @@ export default function LegacyContentMigration({ database }: { database: Firesto
                 {records.map((record) => {
                   const path = record.ref.path;
                   const products = record.ref.parent.id === 'products';
-                  const needsEditor = products || record.ref.parent.id === 'pages' && !canMigratePageStatus(record.id, record.data());
+                  const siteSettings = record.ref.parent.id === 'site_settings';
+                  const needsEditor = products || siteSettings || record.ref.parent.id === 'pages' && !canMigratePageStatus(record.id, record.data());
                   return (
                     <li key={path} className="rounded border border-ink/15 p-3 text-sm">
                       <label className="flex flex-wrap items-center justify-between gap-2">
@@ -77,7 +78,7 @@ export default function LegacyContentMigration({ database }: { database: Firesto
                           <option value="draft">Draft</option>
                         </select>
                       </label>
-                      {needsEditor && <Link className="mt-2 inline-block text-burgundy underline" to={`/admin/${products ? 'products' : 'pages'}/edit/${encodeURIComponent(record.id)}`}>
+                      {needsEditor && <Link className="mt-2 inline-block text-burgundy underline" to={siteSettings ? '/admin/settings' : `/admin/${products ? 'products' : 'pages'}/edit/${encodeURIComponent(record.id)}`}>
                         Review and publish in the editor
                       </Link>}
                       <details className="mt-2">

@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { contentMode, readStates, reconnectContent, subscribeToContent, type ReadStates } from '../services/contentSource';
 import { starterHomepage } from '../data/starterContent';
 import { defaultSettings } from '../data/defaultSettings';
+import { applySiteTheme } from '../lib/siteSettings';
 import { mediaSrc } from '../lib/media';
 import type { ContentState } from '../types';
 
@@ -31,18 +32,8 @@ export function ContentProvider({ children }: { children: ReactNode }) {
     setState((current) => ({ ...current, ...patch, reads: { ...current.reads, [key]: status } }));
   }), [attempt]);
 
-  // Apply CMS-controlled brand colours at runtime (Website Appearance module writes settings.theme).
   useEffect(() => {
-    const t = state.settings.theme;
-    if (!t) return;
-    const rgb = (hex?: string) => {
-      const m = /^#?([0-9a-f]{6})$/i.exec(hex ?? '');
-      if (!m) return null;
-      const n = parseInt(m[1], 16);
-      return `${(n >> 16) & 255} ${(n >> 8) & 255} ${n & 255}`;
-    };
-    const set = (v: string, hex?: string) => { const r = rgb(hex); if (r) document.documentElement.style.setProperty(v, r); };
-    set('--c-burgundy', t.burgundy); set('--c-cream', t.cream); set('--c-gold', t.gold);
+    applySiteTheme(document.documentElement, state.settings.theme);
   }, [state.settings.theme]);
 
   const value = useMemo<Ctx>(() => ({
@@ -76,4 +67,9 @@ export function StarterHomepageContent({ children }: { children: ReactNode }) {
       {children}
     </ContentCtx.Provider>
   );
+}
+
+export function PreviewSettings({ settings, children }: { settings: ContentState['settings']; children: ReactNode }) {
+  const content = useContent();
+  return <ContentCtx.Provider value={{ ...content, settings }}>{children}</ContentCtx.Provider>;
 }

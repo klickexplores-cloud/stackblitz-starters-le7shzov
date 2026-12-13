@@ -51,19 +51,36 @@ export interface Category {
   description?: string;
 }
 
-export interface NavItem { label: string; href: string; dropdown?: 'collections' }
+export interface SettingsLink { label: string; href: string; hidden?: boolean }
+export interface NavItem extends SettingsLink { dropdown?: 'collections'; mobile?: boolean; desktop?: boolean }
+export type FooterGroup = 'shop' | 'help' | 'contact';
+export interface FooterSettings {
+  order?: FooterGroup[];
+  headings?: Partial<Record<FooterGroup, string>>;
+  shopLinks?: SettingsLink[];
+  helpLinks?: SettingsLink[];
+  copyright?: string;
+  newsletter?: boolean;
+}
 
 export interface SiteSettings {
   brandName: string;
   tagline: string;
   logoUrl?: string; // optional CMS override of /logo-color.png
+  brandMedia?: { primary?: string; reversed?: string; favicon?: string };
   announcement: string[];
   contact: { email: string; phone: string; whatsapp: string; address: string; hours?: string };
   social: { instagram?: string; facebook?: string; tiktok?: string };
   navigation: NavItem[];
+  mobileCollections?: boolean;
+  footer?: FooterSettings;
+  whatsapp?: { visible?: boolean; message?: 'enquiry' | 'styling' | 'order' };
   currency: string;
   freeDeliveryThreshold?: number;
-  theme?: { burgundy?: string; cream?: string; gold?: string };
+  theme?: {
+    burgundy?: string; cream?: string; gold?: string;
+    heading?: 'signature' | 'classic'; body?: 'signature' | 'system'; buttons?: 'signature' | 'soft' | 'square';
+  };
 }
 
 export type SectionType =

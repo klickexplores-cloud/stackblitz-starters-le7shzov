@@ -18,6 +18,7 @@ const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard'));
 const AdminPages = lazy(() => import('./components/admin/AdminPages'));
 const PageEditor = lazy(() => import('./components/admin/PageEditor'));
 const AdminProducts = lazy(() => import('./components/admin/AdminProducts'));
+const WebsiteSettings = lazy(() => import('./components/admin/WebsiteSettings'));
 const HomepageBuilder = lazy(() => import('./components/admin/HomepageBuilder'));
 const ProductEditor = lazy(() => import('./components/admin/ProductEditor'));
 const catalogue: ContentKey[] = ['categories', 'products', 'media'];
@@ -47,6 +48,7 @@ const router = createBrowserRouter(createRoutesFromElements(
       <Route path="products/create" element={<ProductEditor create />} />
       <Route path="products/edit/:id" element={<ProductEditor />} />
       <Route path="homepage" element={<HomepageBuilder />} />
+      <Route path="settings" element={<WebsiteSettings />} />
       <Route path="pages" element={<AdminPages />} />
       <Route path="pages/create" element={<PageEditor create />} />
       <Route path="pages/edit/:id" element={<PageEditor />} />
