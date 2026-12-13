@@ -17,6 +17,8 @@ const AdminPage = lazy(() => import('./pages/AdminPage'));
 const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard'));
 const AdminPages = lazy(() => import('./components/admin/AdminPages'));
 const PageEditor = lazy(() => import('./components/admin/PageEditor'));
+const AdminProducts = lazy(() => import('./components/admin/AdminProducts'));
+const ProductEditor = lazy(() => import('./components/admin/ProductEditor'));
 const catalogue: ContentKey[] = ['categories', 'products', 'media'];
 
 function catalogueRoute(page: ReactNode, keys = catalogue, skeletonCount?: number) {
@@ -40,6 +42,9 @@ const router = createBrowserRouter(createRoutesFromElements(
     <Route path="admin" element={<AdminPage />}>
       <Route index element={<AdminDashboard />} />
       <Route path="login" element={null} />
+      <Route path="products" element={<AdminProducts />} />
+      <Route path="products/create" element={<ProductEditor create />} />
+      <Route path="products/edit/:id" element={<ProductEditor />} />
       <Route path="pages" element={<AdminPages />} />
       <Route path="pages/create" element={<PageEditor create />} />
       <Route path="pages/edit/:id" element={<PageEditor />} />
@@ -49,7 +54,7 @@ const router = createBrowserRouter(createRoutesFromElements(
       <Route path="shop" element={catalogueRoute(<ShopPage />)} />
       <Route path="collections/:slug" element={catalogueRoute(<CollectionPage />)} />
       <Route path="products/:slug" element={catalogueRoute(<ProductDetail />, catalogue, 4)} />
-      <Route path="cart" element={catalogueRoute(<CartPage />, ['products'])} />
+      <Route path="cart" element={<CartPage />} />
       <Route path="checkout" element={<CheckoutPending />} />
       <Route path="contact" element={<ContactPage />} />
       <Route path="about" element={infoRoute('about')} />

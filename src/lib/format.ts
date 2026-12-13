@@ -7,7 +7,7 @@ export const effectivePrice = (p: Product) =>
   p.salePrice != null && p.salePrice > 0 && p.salePrice < p.price ? p.salePrice : p.price;
 export const isOnSale = (p: Product) => effectivePrice(p) < p.price;
 export const discountPct = (p: Product) => (isOnSale(p) ? Math.round((1 - effectivePrice(p) / p.price) * 100) : 0);
-export const totalStock = (p: Product) => p.sizes.reduce((s, x) => s + Math.max(0, x.stock), 0);
+export const totalStock = (p: Pick<Product, 'sizes'>) => p.sizes.reduce((s, x) => s + Math.max(0, x.stock), 0);
 export const inStock = (p: Product) => totalStock(p) > 0;
 
 /** Strips tags/control chars from text before it is put into URLs or messages. */

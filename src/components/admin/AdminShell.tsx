@@ -10,7 +10,7 @@ import Logo from '../layout/Logo';
 const modules = [
   { label: 'Dashboard', icon: LayoutDashboard, path: '/admin' },
   { label: 'Pages', icon: Files, path: '/admin/pages' },
-  { label: 'Products', icon: Package },
+  { label: 'Products', icon: Package, path: '/admin/products' },
   { label: 'Collections and Categories', icon: BadgePercent },
   { label: 'Homepage Builder', icon: LayoutTemplate },
   { label: 'Media Library', icon: Images },
@@ -41,7 +41,7 @@ export default function AdminShell({ database, busy, message, logout }: {
   const [open, setOpen] = useState(false);
   const [editorLocked, setEditorLocked] = useState(false);
   const { pathname } = useLocation();
-  const pages = pathname.startsWith('/admin/pages');
+  const module = modules.find(({ path }) => path !== '/admin' && path && pathname.startsWith(path));
 
   return (
     <div className="min-h-screen bg-[#f7f5f4]">
@@ -77,7 +77,7 @@ export default function AdminShell({ database, busy, message, logout }: {
             <button type="button" aria-label="Open navigation" aria-expanded={open} aria-controls="admin-sidebar"
               className="rounded-lg border border-[#e9e2e1] p-2 md:hidden" onClick={() => setOpen(true)}><Menu size={18} /></button>
             <span className="hidden text-ink/60 sm:inline">Administration</span><span className="hidden text-ink/30 sm:inline">/</span>
-            <span className="font-semibold">{pages ? 'Pages' : 'Dashboard'}</span>
+            <span className="font-semibold">{module?.label ?? 'Dashboard'}</span>
           </div>
           <Link className={`${adminButton} shrink-0`} to="/"><BookOpen size={15} aria-hidden="true" className="hidden sm:block" />
             View storefront <ArrowUpRight size={14} aria-hidden="true" /></Link>
