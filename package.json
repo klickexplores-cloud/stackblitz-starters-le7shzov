@@ -8,8 +8,9 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
-    "test": "node --test tests/starter.test.mjs tests/newsletter.test.mjs tests/info-content.test.mjs tests/product.test.mjs",
-    "test:firebase": "node --test tests/firestore.test.mjs"
+    "test": "node --test tests/starter.test.mjs tests/newsletter.test.mjs tests/info-content.test.mjs tests/product.test.mjs tests/homepage.test.mjs",
+    "test:firebase": "node --test tests/firestore.test.mjs",
+    "test:homepage:browser": "node --test tests/homepage.browser.mjs"
   },
   "dependencies": {
     "@fontsource/cormorant-garamond": "^5.3.0",

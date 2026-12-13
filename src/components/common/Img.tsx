@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useContent } from '../../context/ContentContext';
 import { FALLBACK_IMG } from '../../lib/media';
+import { canUseHomepageMedia } from '../../lib/homepageMedia';
 
 interface Props {
   mediaId?: string;
@@ -9,6 +10,7 @@ interface Props {
   eager?: boolean;
   sizes?: string;
   style?: React.CSSProperties;
+  homepageMedia?: boolean;
 }
 
 /**
@@ -16,10 +18,11 @@ interface Props {
  * lazy-loads by default, and falls back gracefully if the file is missing.
  * Replacing a media record in the CMS updates every <Img> that references the id.
  */
-export default function Img({ mediaId, width = 900, className = '', eager, sizes, style }: Props) {
-  const { img, alt } = useContent();
+export default function Img({ mediaId, width = 900, className = '', eager, sizes, style, homepageMedia }: Props) {
+  const { img, alt, media } = useContent();
   const [failedSource, setFailedSource] = useState<string>();
-  const source = img(mediaId, width);
+  const allowed = !homepageMedia || (mediaId && canUseHomepageMedia(mediaId, media[mediaId]?.url));
+  const source = allowed ? img(mediaId, width) : undefined;
   const src = source && source !== failedSource ? source : FALLBACK_IMG;
   const altText = alt(mediaId);
   return (

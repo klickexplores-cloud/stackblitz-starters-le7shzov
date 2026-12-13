@@ -1,15 +1,22 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import PreviewLink from '../common/PreviewLink';
+import { homepageCategories, homepageProducts, readHomepageSection } from '../../lib/homepageContent';
 import { useContent } from '../../context/ContentContext';
 import { newsletterConfigured, subscribeToNewsletter, turnstileSiteKey } from '../../services/newsletter';
 import TurnstileChallenge from './TurnstileChallenge';
-import type { HomepageSection, Product } from '../../types';
+import type { HomepageSection } from '../../types';
 import Img from '../common/Img';
 import { PillLink } from '../common/ui';
 import ProductGrid from '../product/ProductGrid';
 
 type Cfg = Record<string, any>;
 const lines = (s?: string) => (s ?? '').split('\n');
+
+const mobileCrop: Record<string, string> = { center: 'object-center', top: 'object-top', bottom: 'object-bottom', left: 'object-left', right: 'object-right' };
+const desktopCrop: Record<string, string> = { center: 'md:object-center', top: 'md:object-top', bottom: 'md:object-bottom', left: 'md:object-left', right: 'md:object-right' };
+const aspect: Record<string, string> = { portrait: 'aspect-[4/5]', square: 'aspect-square', landscape: 'aspect-[16/11]' };
+const align: Record<string, string> = { left: 'text-left', center: 'text-center', right: 'text-right' };
+const crop = (config: Cfg) => [mobileCrop[config.cropMobile], desktopCrop[config.cropDesktop]].filter(Boolean).join(' ');
 
 /** Two full-bleed panels, like the reference's split hero. All text/images/links come from the CMS. */
 function HeroSplit({ c }: { c: Cfg }) {
@@ -20,11 +27,11 @@ function HeroSplit({ c }: { c: Cfg }) {
         const [h, ...rest] = lines(p.caption);
         return (
           <div key={i} className="relative h-[68vh] min-h-[420px] overflow-hidden bg-ink md:h-[calc(100vh-110px)] md:max-h-[860px]">
-            <Img mediaId={p.mediaId} width={1400} eager={i === 0} className="absolute inset-0 h-full w-full object-cover" />
+            <Img homepageMedia mediaId={p.mediaId} width={1400} eager={i === 0} className={`absolute inset-0 h-full w-full object-cover ${crop(p)}`} />
             <div className="absolute inset-0 bg-gradient-to-t from-ink/70 via-transparent to-transparent" />
             <div className={`absolute inset-x-0 bottom-0 flex flex-col items-start gap-5 p-6 text-white md:flex-row md:items-end md:justify-between md:p-10 ${i === panels.length - 1 ? 'md:pr-24' : ''}`}>
               {p.ctaLabel && <PillLink to={p.ctaHref || '/shop'} light>{p.ctaLabel}</PillLink>}
-              <p className="max-w-[260px] text-[13px] font-medium uppercase leading-snug tracking-[0.1em] md:text-right">
+              <p className={`max-w-[260px] text-[13px] font-medium uppercase leading-snug tracking-[0.1em] ${align[p.align] ?? 'md:text-right'}`}>
                 {h}{rest.map((r, k) => <span key={k} className="block font-normal normal-case tracking-normal text-white/85">{r}</span>)}
               </p>
             </div>
@@ -35,10 +42,8 @@ function HeroSplit({ c }: { c: Cfg }) {
 }
 
 function ProductRow({ c }: { c: Cfg }) {
-  const { products, reads } = useContent();
-  const src = c.source as string;
-  const pick = (p: Product) => src === 'new' ? p.isNew : src === 'bestseller' ? p.bestSeller : src === 'featured' ? p.featured : src === 'sale' ? p.salePrice != null : true;
-  const list = products.filter(pick).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)).slice(0, c.limit ?? 4);
+  const { products, categories, reads } = useContent();
+  const list = homepageProducts(c, products, categories);
   if (reads.products === 'success' && !list.length) return null;
   return (
     <section className="container-x pt-16 md:pt-24" aria-label={c.title}>
@@ -57,14 +62,14 @@ function EditorialTiles({ c }: { c: Cfg }) {
       {tiles.map((t, i) => {
         const [h, ...rest] = lines(t.caption);
         return (
-          <Link key={i} to={t.ctaHref || '/shop'} className="group relative block aspect-[4/5] overflow-hidden bg-ink sm:aspect-[5/6]">
-            <Img mediaId={t.mediaId} width={1100} className="absolute inset-0 h-full w-full object-cover transition-transform duration-700 group-hover:scale-[1.03]" />
+          <PreviewLink key={i} to={t.ctaHref || '/shop'} className={`group relative block overflow-hidden bg-ink ${aspect[t.ratio] ?? 'aspect-[4/5] sm:aspect-[5/6]'}`}>
+            <Img homepageMedia mediaId={t.mediaId} width={1100} className={`absolute inset-0 h-full w-full object-cover transition-transform duration-700 group-hover:scale-[1.03] ${crop(t)}`} />
             <div className="absolute inset-0 bg-gradient-to-t from-ink/65 via-transparent to-transparent" />
             <div className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-4 p-6 text-white md:p-8">
               <span className="btn-pill group-hover:bg-white group-hover:text-ink">{t.ctaLabel || 'Shop'}</span>
-              <p className="text-right text-[12px] font-medium uppercase leading-snug tracking-[0.1em]">{h}{rest.map((r, k) => <span key={k} className="block font-normal normal-case tracking-normal text-white/85">{r}</span>)}</p>
+              <p className={`${align[t.align] ?? 'text-right'} text-[12px] font-medium uppercase leading-snug tracking-[0.1em]`}>{h}{rest.map((r, k) => <span key={k} className="block font-normal normal-case tracking-normal text-white/85">{r}</span>)}</p>
             </div>
-          </Link>);
+          </PreviewLink>);
       })}
     </section>
   );
@@ -72,19 +77,19 @@ function EditorialTiles({ c }: { c: Cfg }) {
 
 function CategoryTiles({ c }: { c: Cfg }) {
   const { categories } = useContent();
-  const list = ((c.categoryIds as string[]) ?? []).map((id) => categories.find((x) => x.id === id)).filter((x) => x && x.visible);
+  const list = homepageCategories(c, categories);
   if (!list.length) return null;
   return (
     <section className="container-x pt-16 md:pt-24" aria-label={c.title}>
       <h2 className="mb-8 text-center text-3xl md:text-5xl">{c.title}</h2>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 md:gap-5">
         {list.map((cat) => cat && (
-          <Link key={cat.id} to={`/collections/${cat.slug}`} className="group block">
+          <PreviewLink key={cat.id} to={`/collections/${cat.slug}`} className="group block">
             <div className="aspect-[4/5] overflow-hidden rounded-[2px] bg-ink">
               <Img mediaId={cat.imageId} width={800} className="h-full w-full object-cover transition-transform duration-700 group-hover:scale-[1.04]" />
             </div>
             <p className="mt-3 text-[13px] font-medium uppercase tracking-[0.14em] group-hover:text-burgundy">{cat.name}</p>
-          </Link>))}
+          </PreviewLink>))}
       </div>
     </section>
   );
@@ -94,11 +99,11 @@ function PromoBanner({ c }: { c: Cfg }) {
   return (
     <section className="mt-16 md:mt-24" aria-label={c.heading}>
       <div className="relative flex min-h-[340px] items-center overflow-hidden bg-ink">
-        <Img mediaId={c.mediaId} width={1800} className="absolute inset-0 h-full w-full object-cover opacity-80" />
-        <div className="container-x relative z-10 py-14 text-white">
-          <p className="mb-3 text-[11px] font-medium uppercase tracking-[0.24em] text-gold">Limited time</p>
-          <h2 className="max-w-xl text-4xl md:text-6xl">{c.heading}</h2>
-          <p className="mt-4 max-w-md text-white/80">{c.text}</p>
+        <Img homepageMedia mediaId={c.mediaId} width={1800} className={`absolute inset-0 h-full w-full object-cover opacity-80 ${crop(c)}`} />
+        <div className={`container-x relative z-10 py-14 text-white ${align[c.align] ?? ''}`}>
+          {c.eyebrow && <p className="mb-3 text-[11px] font-medium uppercase tracking-[0.24em] text-gold">{c.eyebrow}</p>}
+          <h2 className={`max-w-xl text-4xl md:text-6xl ${c.align === 'center' ? 'mx-auto' : c.align === 'right' ? 'ml-auto' : ''}`}>{c.heading}</h2>
+          <p className={`mt-4 max-w-md text-white/80 ${c.align === 'center' ? 'mx-auto' : c.align === 'right' ? 'ml-auto' : ''}`}>{c.text}</p>
           {c.ctaLabel && <div className="mt-7"><PillLink to={c.ctaHref || '/shop'} light>{c.ctaLabel}</PillLink></div>}
         </div>
       </div>
@@ -110,19 +115,19 @@ function BrandIntro({ c }: { c: Cfg }) {
   return (
     <section className="mt-16 bg-cream/60 md:mt-24" aria-label="About the brand">
       <div className="container-x grid items-center gap-10 py-16 md:grid-cols-2 md:py-24">
-        <div>
+        <div className={align[c.align]}>
           <p className="eyebrow">{c.eyebrow}</p>
           <h2 className="mt-4 text-5xl leading-[1.05] md:text-7xl">{c.heading}</h2>
-          <p className="mt-6 max-w-lg text-[15px] leading-relaxed text-ink/75">{c.body}</p>
-          <div className="mt-8"><PillLink to="/about">Our story</PillLink></div>
+          <p className={`mt-6 max-w-lg text-[15px] leading-relaxed text-ink/75 ${c.align === 'center' ? 'mx-auto' : c.align === 'right' ? 'ml-auto' : ''}`}>{c.body}</p>
+          {c.ctaLabel && <div className="mt-8"><PillLink to={c.ctaHref || '/about'}>{c.ctaLabel}</PillLink></div>}
         </div>
-        <div className="aspect-[16/11] overflow-hidden bg-ink"><Img mediaId={c.mediaId} width={1200} className="h-full w-full object-cover" /></div>
+        <div className={`${aspect[c.ratio] ?? 'aspect-[16/11]'} overflow-hidden bg-ink`}><Img homepageMedia mediaId={c.mediaId} width={1200} className={`h-full w-full object-cover ${crop(c)}`} /></div>
       </div>
     </section>
   );
 }
 
-function Newsletter({ c }: { c: Cfg }) {
+function Newsletter({ c, preview }: { c: Cfg; preview: boolean }) {
   const [email, setEmail] = useState('');
   const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
   const [err, setErr] = useState('');
@@ -130,7 +135,7 @@ function Newsletter({ c }: { c: Cfg }) {
   const [challenge, setChallenge] = useState(0);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token || state === 'busy') return;
+    if (preview || !token || state === 'busy') return;
     setState('busy');
     setErr('');
     try {
@@ -151,10 +156,10 @@ function Newsletter({ c }: { c: Cfg }) {
           <form onSubmit={submit} className="self-end" noValidate>
             <div className="flex items-end gap-4">
               <label className="flex-1"><span className="text-[11px] font-semibold uppercase tracking-[0.18em]">Email</span>
-                <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" className="field mt-1" placeholder="you@example.com" /></label>
-              <button disabled={state === 'busy' || !token} className="border-b border-ink pb-2 text-[12px] font-semibold uppercase tracking-[0.18em] hover:text-burgundy disabled:opacity-40">{state === 'busy' ? '…' : 'Subscribe'}</button>
+                <input type="email" disabled={preview} required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" className="field mt-1" placeholder="you@example.com" /></label>
+              <button disabled={preview || state === 'busy' || !token} className="border-b border-ink pb-2 text-[12px] font-semibold uppercase tracking-[0.18em] hover:text-burgundy disabled:opacity-40">{state === 'busy' ? '…' : 'Subscribe'}</button>
             </div>
-            {newsletterConfigured && turnstileSiteKey
+            {preview ? <p className="mt-3 text-xs text-ink/65">Newsletter signup is disabled in preview.</p> : newsletterConfigured && turnstileSiteKey
               ? <TurnstileChallenge key={challenge} siteKey={turnstileSiteKey} onToken={setToken} />
               : <p className="mt-3 text-xs text-ink/65">Newsletter sign-up is currently unavailable.</p>}
           </form>)}
@@ -164,7 +169,9 @@ function Newsletter({ c }: { c: Cfg }) {
   );
 }
 
-export function renderSection(s: HomepageSection) {
+export function renderSection(section: HomepageSection, preview = false) {
+  const s = readHomepageSection(section);
+  if (!s) return null;
   switch (s.type) {
     case 'hero_split': return <HeroSplit key={s.id} c={s.config} />;
     case 'product_row': return <ProductRow key={s.id} c={s.config} />;
@@ -172,7 +179,7 @@ export function renderSection(s: HomepageSection) {
     case 'category_tiles': return <CategoryTiles key={s.id} c={s.config} />;
     case 'promo_banner': return <PromoBanner key={s.id} c={s.config} />;
     case 'brand_intro': return <BrandIntro key={s.id} c={s.config} />;
-    case 'newsletter': return <Newsletter key={s.id} c={s.config} />;
+    case 'newsletter': return <Newsletter key={s.id} c={s.config} preview={preview} />;
     default: return null; // unknown section types from a newer CMS are skipped, never crash the page
   }
 }

@@ -1,4 +1,4 @@
-import { Link } from 'react-router-dom';
+import PreviewLink from './PreviewLink';
 import type { ReactNode } from 'react';
 
 export const Arrow = () => (
@@ -14,9 +14,7 @@ export function PillLink({ to, children, light, className = '' }: { to: string; 
     <span className="-ml-1 w-0 overflow-hidden opacity-0 transition-all duration-200 group-hover:w-4 group-hover:opacity-100"><Arrow /></span>
     {children}
   </>);
-  return /^https?:/.test(to)
-    ? <a href={to} target="_blank" rel="noopener noreferrer" className={cls}>{inner}</a>
-    : <Link to={to} className={cls}>{inner}</Link>;
+  return <PreviewLink to={to} className={cls} external={/^https?:/.test(to)}>{inner}</PreviewLink>;
 }
 
 export function Empty({ title, text, action }: { title: string; text?: string; action?: ReactNode }) {
