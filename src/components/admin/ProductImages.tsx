@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useContent } from '../../context/ContentContext';
-import { mediaSrc } from '../../lib/media';
+import { mediaSelectable, mediaSrc } from '../../lib/media';
 import { productLimits } from '../../lib/productContent';
 import Img from '../common/Img';
 import { adminButton, adminInput } from './AdminShell';
@@ -8,7 +8,7 @@ import { adminButton, adminInput } from './AdminShell';
 export default function ProductImages({ ids, change }: { ids: string[]; change: (ids: string[]) => void }) {
   const { media, reads } = useContent();
   const [selected, setSelected] = useState('');
-  const options = Object.values(media).filter((record) => !ids.includes(record.id) && mediaSrc(record));
+  const options = Object.values(media).filter((record) => !ids.includes(record.id) && mediaSelectable(record));
   function move(from: number, to: number) {
     const next = [...ids];
     const [id] = next.splice(from, 1);

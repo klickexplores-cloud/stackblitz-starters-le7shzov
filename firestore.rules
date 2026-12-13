@@ -29,10 +29,81 @@ service cloud.firestore {
     match /{collectionName}/{documentId} {
       allow read: if isStorefrontCollection(collectionName) && resource.data.status == 'published';
       allow read: if isStorefrontCollection(collectionName) && isAdministrator();
-      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products', 'homepage_sections', 'site_settings'])
+      allow create, update: if isStorefrontCollection(collectionName) && !(collectionName in ['pages', 'products', 'homepage_sections', 'site_settings', 'media'])
         && isAdministrator()
         && request.resource.data.status in ['draft', 'published'];
-      allow delete: if isStorefrontCollection(collectionName) && !(collectionName in ['products', 'homepage_sections', 'site_settings']) && isAdministrator();
+      allow delete: if isStorefrontCollection(collectionName) && !(collectionName in ['products', 'homepage_sections', 'site_settings', 'media']) && isAdministrator();
+    }
+
+    function isMediaWriter() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/media_operators/$(request.auth.uid)).data.enabled == true;
+    }
+
+    function mediaCrop(crop) {
+      return crop is map && crop.keys().hasOnly(['x', 'y', 'ratio'])
+        && crop.ratio in ['original', 'square', 'portrait', 'landscape']
+        && crop.x is int && crop.x >= 0 && crop.x <= 100 && crop.y is int && crop.y >= 0 && crop.y <= 100;
+    }
+
+    function managedMedia(value, id) {
+      let record = getAfter(/databases/$(database)/documents/media_library/$(id)).data;
+      return value.keys().hasOnly(['managed', 'status', 'selectable', 'url', 'name', 'alt', 'folder',
+        'crop', 'version', 'width', 'height', 'bytes', 'format'])
+        && value.managed == true && value.status == 'published' && value.selectable is bool
+        && value.url is string && value.url.matches('^https://res[.]cloudinary[.]com/[a-z0-9_-]+/image/upload/v[0-9]+/[a-z0-9_-]+/published/[a-f0-9-]+[.](jpg|png|webp)$')
+        && homeText(value.name, 100) && value.name.size() > 0 && homeText(value.alt, 180) && homeText(value.folder, 60)
+        && value.width is int && value.width > 0 && value.width <= 6000
+        && value.height is int && value.height > 0 && value.height <= 6000
+        && value.bytes is int && value.bytes > 0 && value.bytes <= 5000000
+        && value.version is int && value.version > 0 && value.format in ['jpg', 'png', 'webp']
+        && value.crop.keys().hasOnly(['desktop', 'mobile']) && mediaCrop(value.crop.desktop) && mediaCrop(value.crop.mobile)
+        && record.published == value && hasAdministratorRole(record.actor);
+    }
+
+    match /media/{id} {
+      allow read: if isMediaWriter();
+      allow create: if (isAdministrator() && request.resource.data.status in ['draft', 'published']
+        && !request.resource.data.keys().hasAny(['managed', 'selectable']))
+        || (isMediaWriter() && managedMedia(request.resource.data, id));
+      allow update: if (isAdministrator() && request.resource.data.status in ['draft', 'published']
+        && !resource.data.keys().hasAny(['managed', 'selectable'])
+        && !request.resource.data.keys().hasAny(['managed', 'selectable']))
+        || (isMediaWriter() && managedMedia(request.resource.data, id));
+    }
+
+    match /media_library/{id} {
+      allow read: if isAdministrator() || isMediaWriter();
+      allow create, update: if isMediaWriter()
+        && request.resource.data.keys().hasOnly(['name', 'alt', 'folder', 'crop', 'status', 'pending',
+          'active', 'published', 'rollback', 'actor', 'updatedAt', 'revision'])
+        && request.resource.data.status in ['draft', 'published', 'replacement', 'deletion-requested']
+        && request.resource.data.revision is int && request.resource.data.revision > 0
+        && hasAdministratorRole(request.resource.data.actor);
+    }
+
+    match /media_upload_grants/{id} {
+      allow read: if isMediaWriter() || isAdministrator();
+      allow create, update: if isMediaWriter();
+    }
+
+    match /media_rate/{id} {
+      allow read, create, update: if isMediaWriter();
+    }
+
+    match /media_history/{id} {
+      allow read: if isAdministrator() || isMediaWriter();
+      allow create: if isMediaWriter()
+        && request.resource.data.keys().hasOnly(['id', 'action', 'actor', 'at', 'assetId',
+          'previous', 'privateAsset', 'previousDraft', 'grant', 'references'])
+        && request.resource.data.action in ['upload-failed', 'upload-accepted', 'edited',
+          'published', 'rolled-back', 'deletion-requested', 'deletion-blocked', 'deletion-cancelled'];
+    }
+
+    // The only versions collection group is the private page publication history.
+    // The reference audit must also see archived pages whose parent no longer exists.
+    match /{ancestor=**}/versions/{revision} {
+      allow list: if isAdministrator();
     }
 
     function homeText(value, max) {
@@ -108,7 +179,7 @@ service cloud.firestore {
 
     function settingsImage(id) {
       let image = getAfter(/databases/$(database)/documents/media/$(id)).data;
-      return image.status == 'published' && homeText(image.url, 1200)
+      return image.status == 'published' && image.get('selectable', true) == true && homeText(image.url, 1200)
         && image.url.matches('(?i)^https://[^/@?#\\s\\\\]+/[^?#\\s\\\\]*[.](png|jpe?g|webp|avif|gif|ico)([?#][^\\s\\\\]*)?$');
     }
 
@@ -607,7 +678,7 @@ service cloud.firestore {
     }
 
     match /product_legacy/{productId} {
-      allow get: if isAdministrator();
+      allow read: if isAdministrator();
       allow create: if isAdministrator()
         && request.resource.data == get(/databases/$(database)/documents/products/$(productId)).data;
     }

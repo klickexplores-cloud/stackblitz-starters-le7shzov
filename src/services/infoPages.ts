@@ -159,7 +159,7 @@ export async function commitPage(database: Firestore, workspace: PageWorkspace, 
     if (usedSlugs.some((claim) => claim.exists() && claim.data().pageId !== workspace.id)) {
       throw new Error('This URL is already assigned to another information page.');
     }
-    if (media.some((snapshot) => snapshot.data()?.status !== 'published' || !httpsMediaUrl(snapshot.data()?.url))) {
+    if (media.some((snapshot) => snapshot.data()?.status !== 'published' || snapshot.data()?.selectable === false || !httpsMediaUrl(snapshot.data()?.url))) {
       throw new Error('Each image must exist in the published media library with a valid HTTPS URL before you publish this page.');
     }
 

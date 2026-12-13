@@ -65,7 +65,7 @@ function PageEditorSession({ pageId, create, template }: {
   }, [locked, setEditorLocked]);
 
   const library = useMemo(() => Object.values(media)
-    .filter((item) => httpsMediaUrl(item.url))
+    .filter((item) => item.selectable !== false && httpsMediaUrl(item.url))
     .sort((a, b) => mediaLabel(a).localeCompare(mediaLabel(b))), [media]);
 
   useEffect(() => {

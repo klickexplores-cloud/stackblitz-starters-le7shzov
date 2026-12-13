@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { createMockUserToken } from '@firebase/util';
+import { MediaLibrary } from '../media-worker/library.mjs';
+import { FakeCloudinary, png, stagingStore } from './media-fake.mjs';
 import { SubscriberWriter } from '../newsletter/firebase.mjs';
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
@@ -99,7 +101,10 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
         await updateDoc(published, { status: 'draft' });
       } else {
         await updateDoc(doc(admin, path, 'draft-fixture'), { marker: 'updated' });
-        if (path !== 'site_settings') await deleteDoc(published);
+        if (path === 'media') {
+          await denied(deleteDoc(published));
+          await updateDoc(published, { status: 'draft' });
+        } else if (path !== 'site_settings') await deleteDoc(published);
       }
     }
   });
@@ -888,6 +893,54 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     } finally {
       await server.close();
     }
+  });
+
+  await t.test('managed media publication is worker-only and reference review retains the file', async () => {
+    const writer = 'media-operator';
+    await fixture('media_operators/' + writer, { enabled: { booleanValue: true } });
+    await fixture('administrators/media-editor', { role: { booleanValue: true } });
+    const store = stagingStore({ FIREBASE_PROJECT_ID: projectId, FIREBASE_API_KEY: 'demo-key' });
+    store.session = { token: createMockUserToken({ sub: writer }, projectId), expiry: Date.now() + 60_000 };
+    // Unit and browser suites exercise authorization. Use fixed emulator claims for
+    // Rules tests without creating an Identity Toolkit account in this suite.
+    const actor = 'media-editor';
+    const token = createMockUserToken({ sub: actor }, projectId);
+    store.administrator = async () => (await store.get('administrators/' + actor, token)).data.role === true
+      ? actor : Promise.reject(new Error('revoked'));
+    const provider = new FakeCloudinary();
+    const library = new MediaLibrary(store, provider, true);
+    const grant = await library.allocate(actor, { name: 'Rules fixture', alt: '', folder: '', bytes: png.length, mime: 'image/png' });
+    const record = await library.accept(actor, token, grant.grant,
+      new Request('http://127.0.0.1/upload', { method: 'PUT', body: png, headers: { 'Content-Type': 'image/png' } }));
+    const published = doc(guest, 'media', record.id);
+    await denied(getDoc(published));
+    await denied(getDoc(doc(guest, 'media_library', record.id)));
+    await denied(setDoc(doc(admin, 'media_library', record.id), { name: 'forged' }));
+    await denied(setDoc(doc(admin, 'media', 'forged-media'), { managed: true, status: 'published' }));
+    const live = await library.publish(actor, token, record.id, record.revision);
+    assert.equal((await getDoc(published)).data().managed, true);
+    assert.equal((await getDoc(published)).data().width, 1);
+    await denied(updateDoc(doc(admin, 'media', record.id), { url: 'https://example.test/forged.png' }));
+    await denied(deleteDoc(doc(admin, 'media', record.id)));
+    await denied(setDoc(doc(admin, 'media_operators', 'approved'), { enabled: true }));
+
+    await fixture('page_publication_archives/missing-parent/versions/older', {
+      blocks: { stringValue: JSON.stringify([{ type: 'image', mediaId: record.id }]) },
+    });
+    await assert.rejects(library.requestDeletion(actor, token, record.id, live.revision), /still referenced/);
+    assert.equal((await getDoc(published)).data().selectable, true);
+    await fixture('page_publication_archives/missing-parent/versions/older', { blocks: { stringValue: '[]' } });
+    const requested = await library.requestDeletion(actor, token, record.id, live.revision);
+    assert.equal(requested.status, 'deletion-requested');
+    assert.equal((await getDoc(published)).data().selectable, false);
+    assert.equal(provider.assets.size, 2);
+    await library.cancelDeletion(actor, record.id, requested.revision);
+    assert.equal((await getDoc(published)).data().selectable, true);
+    await denied(getDocs(collection(guest, 'media_history')));
+    await fixture('administrators/media-editor', { role: { booleanValue: false } });
+    await assert.rejects(library.allocate(actor, { name: 'After revocation', alt: '', folder: '', bytes: png.length, mime: 'image/png' }).then(async (next) =>
+      library.accept(actor, token, next.grant, new Request('http://127.0.0.1/upload', { method: 'PUT', body: png, headers: { 'Content-Type': 'image/png' } }))), /revoked/);
+    assert.equal(provider.assets.size, 2);
   });
 
 });
