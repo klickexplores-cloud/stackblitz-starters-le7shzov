@@ -6,10 +6,16 @@ import { Icon } from '../common/ui';
 import AnnouncementBar from './AnnouncementBar';
 import Logo from './Logo';
 import PreviewLink, { ReadOnlyLinks } from '../common/PreviewLink';
-import { isPublishedDestination } from '../../lib/siteSettings';
+import { httpsMediaUrl } from '../../lib/media';
+import { isPublishedNavigationDestination } from '../../lib/siteSettings';
+
+function externalNavigation(href: string) {
+  const url = httpsMediaUrl(href);
+  return !!url && url.origin !== window.location.origin;
+}
 
 const navCls = ({ isActive }: { isActive: boolean }) =>
-  `relative py-1 text-[15px] font-medium uppercase tracking-[0.1em] transition-colors hover:text-burgundy lg:text-[17px] ${isActive ? 'text-burgundy' : ''}`;
+  `relative min-w-0 max-w-[min(100%,12rem)] text-center [overflow-wrap:anywhere] py-1 text-[15px] font-medium uppercase tracking-[0.1em] transition-colors hover:text-burgundy lg:text-[17px] ${isActive ? 'text-burgundy' : ''}`;
 
 export default function Header() {
   const { settings, categories, pages } = useContent();
@@ -22,10 +28,13 @@ export default function Header() {
   const [drop, setDrop] = useState(false);
   const [search, setSearch] = useState(false);
   const [q, setQ] = useState('');
+  const headerRef = useRef<HTMLElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const dropRef = useRef<HTMLDivElement>(null);
   const cats = categories.filter((c) => c.visible);
   const links = settings.navigation.filter((item) => !item.hidden
-    && (item.dropdown || isPublishedDestination(item.href, pages, categories)));
+    && (item.dropdown || isPublishedNavigationDestination(item.href, pages, categories, window.location.origin)));
   const desktop = links.filter((item) => item.desktop !== false);
   const mobile = links.filter((item) => item.mobile !== false && !item.dropdown);
 
@@ -38,11 +47,24 @@ export default function Header() {
   }, [preview]);
   useEffect(() => { setMenu(false); setDrop(false); setSearch(false); }, [loc.pathname]);
   useEffect(() => { if (preview) return; document.body.style.overflow = menu ? 'hidden' : ''; return () => { document.body.style.overflow = ''; }; }, [menu, preview]);
+  function closeMenu() {
+    setMenu(false);
+    menuButton.current?.focus();
+  }
+
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { setDrop(false); setMenu(false); setSearch(false); } };
-    window.addEventListener('keydown', esc);
-    return () => window.removeEventListener('keydown', esc);
-  }, []);
+    const owner = headerRef.current?.ownerDocument;
+    if (!owner) return;
+    if (menu) closeButton.current?.focus();
+    const esc = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (menu) closeMenu();
+      setDrop(false);
+      setSearch(false);
+    };
+    owner.addEventListener('keydown', esc);
+    return () => owner.removeEventListener('keydown', esc);
+  }, [menu]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,22 +73,22 @@ export default function Header() {
   };
 
   return (
-    <header className="sticky top-0 z-40 bg-white">
+    <header ref={headerRef} className="sticky top-0 z-40 bg-white">
       <AnnouncementBar />
-      <div className="flex h-14 border-b border-ink md:h-[68px]">
+      <div className="flex h-14 border-b border-ink md:h-auto md:min-h-[68px]">
         {/* logo cell — collapses to the emblem on scroll */}
-        <div className="flex items-center border-r border-ink px-4 md:px-6">
+        <div className="flex shrink-0 items-center border-r border-ink px-4 md:px-6">
           <Logo compact={scrolled} />
         </div>
 
         {/* desktop nav */}
-        <nav className={`hidden min-w-0 flex-1 items-center justify-center md:flex ${desktop.length > 5 ? 'gap-3 lg:gap-7' : 'gap-7 lg:gap-12'}`} aria-label="Main">
+        <nav className={`hidden min-w-0 flex-1 flex-wrap content-center items-center justify-center gap-y-1 md:flex ${desktop.length > 5 ? 'gap-3 lg:gap-7' : 'gap-7 lg:gap-12'}`} aria-label="Main">
           {desktop.map((item, index) =>
             item.dropdown === 'collections' ? (
               <div
                 key={index}
                 ref={dropRef}
-                className="relative"
+                className="relative min-w-0 basis-auto max-w-[min(100%,12rem)]"
                 onMouseEnter={() => setDrop(true)}
                 onMouseLeave={() => setDrop(false)}
                 onBlur={(e) => { if (!dropRef.current?.contains(e.relatedTarget as Node)) setDrop(false); }}
@@ -88,20 +110,21 @@ export default function Header() {
                 )}
               </div>
             ) : (
-              <PreviewLink key={index} to={item.href} activeClass={navCls}>{item.label}</PreviewLink>
+              <PreviewLink key={index} to={item.href} external={externalNavigation(item.href)}
+                activeClass={navCls}>{item.label}</PreviewLink>
             ),
           )}
         </nav>
         <div className="flex-1 md:hidden" />
 
         {/* actions */}
-        <div className="flex items-stretch border-l border-ink">
+        <div className="flex shrink-0 items-stretch border-l border-ink">
           <button onClick={() => setSearch((s) => !s)} disabled={preview} aria-label="Search" aria-expanded={search} className="flex w-12 items-center justify-center hover:text-burgundy md:w-14">{Icon.search}</button>
           <PreviewLink to="/cart" aria-label={`Cart, ${count} item${count === 1 ? '' : 's'}`} className="relative flex w-12 items-center justify-center border-l border-ink hover:text-burgundy md:w-14">
             {Icon.bag}
             <span className="absolute bottom-2.5 text-[10px] font-semibold md:bottom-3.5">{count}</span>
           </PreviewLink>
-          <button onClick={() => setMenu(true)} aria-label="Open menu" className="flex w-12 items-center justify-center border-l border-ink md:hidden">{Icon.menu}</button>
+          <button ref={menuButton} onClick={() => setMenu(true)} aria-label="Open menu" aria-expanded={menu} className="flex w-12 items-center justify-center border-l border-ink md:hidden">{Icon.menu}</button>
         </div>
       </div>
 
@@ -119,11 +142,11 @@ export default function Header() {
         <div className="fixed inset-0 z-50 flex flex-col bg-white md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
           <div className="flex h-14 items-center justify-between border-b border-ink px-4">
             <Logo compact />
-            <button onClick={() => setMenu(false)} aria-label="Close menu">{Icon.close}</button>
+            <button ref={closeButton} onClick={closeMenu} aria-label="Close menu">{Icon.close}</button>
           </div>
-          <nav className="flex-1 overflow-y-auto px-5 py-6">
+          <nav className="min-w-0 flex-1 overflow-y-auto px-5 py-6 [overflow-wrap:anywhere]">
             {mobile.map((item, index) => (
-              <PreviewLink key={index} to={item.href} className="block border-b border-ink/10 py-4 font-serif text-3xl">{item.label}</PreviewLink>
+              <PreviewLink key={index} to={item.href} external={externalNavigation(item.href)} className="block border-b border-ink/10 py-4 font-serif text-3xl">{item.label}</PreviewLink>
             ))}
             {settings.mobileCollections !== false && <>
               <p className="eyebrow mb-3 mt-8">Collections</p>

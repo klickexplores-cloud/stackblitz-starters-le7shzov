@@ -841,6 +841,7 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       const live = (await getDoc(doc(guest, main))).data();
       assert.equal(live.brandName, 'New brand');
       assert.equal(live.contact.whatsapp, '233241234567');
+      assert.equal(live.contact.phone, '+233241234567');
       assert.equal(live.internal, undefined);
       assert.equal(live.editorialNote, undefined);
       assert.equal(live.revision, undefined);
@@ -862,6 +863,24 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
         await denied(batch.commit());
         assert.deepEqual((await getDoc(doc(guest, main))).data(), live);
       }
+      for (const [field, bad] of [['phone', '-------'], ['phone', '+00442079460958'],
+        ['phone', '+2330241234567'], ['phone', '+1234567'], ['whatsapp', '2330241234567']]) {
+        const revision = crypto.randomUUID();
+        const next = { ...current.fields, contact: { ...current.fields.contact, [field]: bad } };
+        const batch = writeBatch(admin);
+        batch.set(doc(admin, draft), { settings: next, revision, publishing: true, updatedAt: serverTimestamp() });
+        batch.set(doc(admin, revisionPath, revision), { previous: live, fields: next, createdAt: serverTimestamp() });
+        batch.set(doc(admin, revisionPath, revision, 'footer', 'shop'), { links: next.footer.shopLinks, createdAt: serverTimestamp() });
+        batch.set(doc(admin, main), { ...next, status: 'published' });
+        await denied(batch.commit());
+        assert.deepEqual((await getDoc(doc(guest, main))).data(), live);
+      }
+      await commitSettings(admin, current, {
+        ...current.fields, logoUrl: 'https://example.test/legacy-logo.png',
+        brandMedia: { reversed: 'brand-reversed', favicon: 'brand-favicon' },
+        contact: { ...current.fields.contact, phone: '0044 20 7946 0958', whatsapp: '+233 (24) 123-4567' },
+      }, true);
+      assert.equal((await getDoc(doc(guest, main))).data().contact.phone, '+442079460958');
       await fixture('administrators/second-admin', { role: { booleanValue: false } });
       await denied(loadSettings(secondAdmin));
       await denied(setDoc(doc(secondAdmin, draft), { settings: {}, revision: '00000000-0000-4000-a000-000000000000', updatedAt: serverTimestamp() }));

@@ -2,6 +2,7 @@ import { defaultSettings } from '../data/defaultSettings';
 import type { Category, FooterGroup, InfoPage, NavItem, SettingsLink, SiteSettings } from '../types';
 import { findPublishedPage } from './infoContent';
 import { httpsMediaUrl } from './media';
+import { validLegacyProductSlug } from './productContent';
 
 export const footerGroups: FooterGroup[] = ['shop', 'help', 'contact'];
 export const footerHeadings = { shop: 'Shop', help: 'Help', contact: 'Visit & contact' };
@@ -47,11 +48,44 @@ export function isPublishedDestination(href: string, pages: InfoPage[], categori
     : Boolean(findPublishedPage(pages, href.slice(1)));
 }
 
+function navigationPath(href: string) {
+  const path = href.split(/[?#]/, 1)[0].replace(/\/$/, '') || '/';
+  try {
+    const segments = path.split('/').map(decodeURIComponent);
+    return segments.some((part) => /[/\\\s\u0000-\u001f\u007f]/.test(part)) ? '' : segments.join('/');
+  } catch {
+    return '';
+  }
+}
+const legacyProductPath = (path: string) => path.startsWith('/products/') && validLegacyProductSlug(path.slice(10));
+
+// Existing public links can be more expressive than the destinations offered by the editor.
+function existingNavigationHref(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value || /[\s\u0000-\u001f\u007f\\]/.test(value)) return;
+  if (httpsMediaUrl(value)) return value;
+  if (!value.startsWith('/') || value.startsWith('//')) return;
+  const path = navigationPath(value);
+  if (settingsHref(path) || legacyProductPath(path) || path === '/checkout') return value;
+}
+
+export function isPublishedNavigationDestination(href: string, pages: InfoPage[], categories: Category[], origin?: string) {
+  if (!existingNavigationHref(href)) return false;
+  const remote = httpsMediaUrl(href);
+  if (remote && remote.origin !== origin) return true;
+  const path = navigationPath(remote?.pathname ?? href);
+  return path === '/checkout' || legacyProductPath(path) || isPublishedDestination(path, pages, categories);
+}
+
+export function needsNavigationReview(navigation: NavItem[]) {
+  return navigation.length > navLimit || navigation.some(({ href, label }) => !settingsHref(href) || label.length > 48);
+}
+
 export function settingsPhone(value: unknown) {
-  if (typeof value !== 'string' || !/^\+?[0-9 ()-]{7,26}$/.test(value)) return;
-  let digits = value.replace(/\D/g, '');
-  if (digits.startsWith('00') && !value.startsWith('+')) digits = digits.slice(2);
-  else if (/^0[0-9]{9}$/.test(digits) && !value.startsWith('+')) digits = '233' + digits.slice(1);
+  const number = typeof value === 'string' ? value.trim() : '';
+  if (!/^\+?[0-9 ()-]{7,26}$/.test(number)) return;
+  let digits = number.replace(/\D/g, '');
+  if (digits.startsWith('00') && !number.startsWith('+')) digits = digits.slice(2);
+  else if (/^0[0-9]{9}$/.test(digits) && !number.startsWith('+')) digits = '233' + digits.slice(1);
   if (!/^[1-9][0-9]{7,14}$/.test(digits) || digits.startsWith('233') && !/^233[1-9][0-9]{8}$/.test(digits)) return;
   return digits;
 }
@@ -98,11 +132,12 @@ export function paletteErrors(theme?: SiteSettings['theme']) {
   ].filter(([a, b]) => contrastRatio(a, b) < 4.5).map(([, , label]) => label);
 }
 
-function safeLinks(value: unknown, max: number, draft = false): NavItem[] {
-  return entries(value, max).flatMap((item) => {
+function readLinks(value: unknown, { draft = false, navigation = false } = {}): NavItem[] {
+  return entries(value, navigation ? Infinity : footerLinkLimit).flatMap((item) => {
     const raw = record(item);
-    const label = draft && typeof raw.label === 'string' ? raw.label.slice(0, 48) : text(raw.label, 48);
-    const href = settingsHref(raw.href);
+    const labelLimit = navigation ? Infinity : 48;
+    const label = draft && typeof raw.label === 'string' ? raw.label.slice(0, labelLimit) : text(raw.label, labelLimit);
+    const href = navigation ? existingNavigationHref(raw.href) : settingsHref(raw.href);
     if ((!draft && !label) || !href) return [];
     return [{
       label, href,
@@ -141,7 +176,7 @@ export function siteSettings(value: unknown): SiteSettings {
       const url = settingsSocial(network, social[network]);
       return url ? [[network, url]] : [];
     })),
-    navigation: Array.isArray(data.navigation) ? safeLinks(data.navigation, navLimit) : defaultSettings.navigation,
+    navigation: Array.isArray(data.navigation) ? readLinks(data.navigation, { navigation: true }) : defaultSettings.navigation,
     currency: 'GHS',
     ...(legacyLogo ? { logoUrl: legacyLogo } : {}),
     ...(typeof amount === 'number' && Number.isFinite(amount) && amount >= 0 && amount <= 1_000_000 ? { freeDeliveryThreshold: amount } : {}),
@@ -153,8 +188,8 @@ export function siteSettings(value: unknown): SiteSettings {
     ...(data.footer ? { footer: {
       ...(order.length === 3 && new Set(order).size === 3 ? { order } : {}),
       headings: Object.fromEntries(footerGroups.flatMap((group) => text(headings[group], 60) ? [[group, text(headings[group], 60)]] : [])),
-      ...(Array.isArray(footer.shopLinks) ? { shopLinks: safeLinks(footer.shopLinks, footerLinkLimit).map(footerLink) } : {}),
-      ...(Array.isArray(footer.helpLinks) ? { helpLinks: safeLinks(footer.helpLinks, footerLinkLimit).map(footerLink) } : {}),
+      ...(Array.isArray(footer.shopLinks) ? { shopLinks: readLinks(footer.shopLinks).map(footerLink) } : {}),
+      ...(Array.isArray(footer.helpLinks) ? { helpLinks: readLinks(footer.helpLinks).map(footerLink) } : {}),
       copyright: text(footer.copyright, 150), newsletter: footer.newsletter === true,
     } } : {}),
     ...(data.whatsapp ? { whatsapp: { visible: whatsapp.visible !== false,
@@ -174,7 +209,7 @@ function footerLink({ label, href, hidden }: SettingsLink): SettingsLink {
 export function validateSettings(value: SiteSettings) {
   const checked = siteSettings(value);
   if (value.navigation.length > navLimit || [value.footer?.shopLinks, value.footer?.helpLinks].some((items) => items && items.length > footerLinkLimit)) {
-    throw new Error('Use up to six navigation links and six links per footer group.');
+    throw new Error('Review the navigation and footer links before publishing. Use up to six links in each group.');
   }
   if (!value.brandName.trim()) throw new Error('Enter a brand name.');
   const problems = paletteErrors(value.theme);
@@ -191,22 +226,44 @@ export function validateSettings(value: SiteSettings) {
     if (value.social[key]?.trim() && !checked.social[key]) throw new Error('Enter an approved HTTPS profile URL for ' + key + '.');
   }
   for (const list of [value.navigation, value.footer?.shopLinks, value.footer?.helpLinks]) {
-    if (list?.some((link) => !link.label.trim() || !settingsHref(link.href))) throw new Error('Every link needs a label and an approved destination.');
+    if (list?.some((link) => !link.label.trim() || link.label.trim().length > 48 || !settingsHref(link.href))) {
+      throw new Error('Review legacy links before publishing. Every link needs a label of up to 48 characters and an approved destination.');
+    }
   }
   if (value.freeDeliveryThreshold !== undefined && checked.freeDeliveryThreshold === undefined) {
     throw new Error('Enter a delivery threshold between GH₵0 and GH₵1,000,000.');
   }
+  const phone = settingsPhone(value.contact.phone);
+  checked.contact.phone = phone ? '+' + phone : '';
   return checked;
 }
 
-const toRgb = (hex: string) => hex.slice(1).match(/../g)!.map((byte) => parseInt(byte, 16)).join(' ');
+const rgbChannels = (hex: string) => hex.slice(1).match(/../g)!.map((byte) => parseInt(byte, 16));
+const footerBackground = '#171717';
+
+// Keep the intended muted tone when it passes. Otherwise increase its opacity until
+// the composited colour meets normal-text AA contrast against the footer surface.
+export function footerTextColor(cream: string, minimumOpacity: number) {
+  const foreground = rgbChannels(cream);
+  const background = rgbChannels(footerBackground);
+  for (let opacity = minimumOpacity; opacity <= 100; opacity += 1) {
+    const blended = '#' + foreground.map((value, index) =>
+      Math.round((value * opacity + background[index] * (100 - opacity)) / 100).toString(16).padStart(2, '0')).join('');
+    if (contrastRatio(blended, footerBackground) >= 4.5) return blended;
+  }
+  return brandPalettes.Signature.cream;
+}
 
 export function applySiteTheme(element: HTMLElement, theme?: SiteSettings['theme']) {
   // Older or directly edited records with insufficient contrast use the established palette.
   const palette = paletteErrors(theme).length ? brandPalettes.Signature : { ...brandPalettes.Signature, ...theme };
   for (const name of ['burgundy', 'cream', 'gold'] as const) {
     const hex = cleanHex(palette[name]) ?? brandPalettes.Signature[name];
-    element.style.setProperty('--c-' + name, toRgb(hex));
+    element.style.setProperty('--c-' + name, rgbChannels(hex).join(' '));
+  }
+  const cream = cleanHex(palette.cream) ?? brandPalettes.Signature.cream;
+  for (const [name, opacity] of [['muted', 50], ['intro', 70], ['contact', 75]] as const) {
+    element.style.setProperty('--c-footer-' + name, rgbChannels(footerTextColor(cream, opacity)).join(' '));
   }
   element.style.setProperty('--font-heading', theme?.heading === 'classic' ? 'Georgia, serif' : '"Cormorant Garamond", Georgia, serif');
   element.style.setProperty('--font-body', theme?.body === 'system'
@@ -230,10 +287,10 @@ export function editableSettings(value: unknown) {
     if (typeof theme[key] === 'string') settings.theme = { ...settings.theme, [key]: theme[key] };
   }
   if (typeof raw.brandName === 'string') settings.brandName = raw.brandName;
-  if (Array.isArray(raw.navigation)) settings.navigation = safeLinks(raw.navigation, navLimit, true);
+  if (Array.isArray(raw.navigation)) settings.navigation = readLinks(raw.navigation, { navigation: true, draft: true });
   const footer = record(raw.footer);
   for (const key of ['shopLinks', 'helpLinks'] as const) {
-    if (Array.isArray(footer[key])) settings.footer = { ...settings.footer, [key]: safeLinks(footer[key], footerLinkLimit, true).map(footerLink) };
+    if (Array.isArray(footer[key])) settings.footer = { ...settings.footer, [key]: readLinks(footer[key], { draft: true }).map(footerLink) };
   }
   return settings;
 }

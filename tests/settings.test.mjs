@@ -5,7 +5,7 @@ import { createServer } from 'vite';
 const server = await createServer({ configFile: false, server: { middlewareMode: true, ws: false } });
 after(() => server.close());
 const {
-  applySiteTheme, brandingImage, brandPalettes, editableSettings, isPublishedDestination, paletteErrors, settingsEmail,
+  applySiteTheme, brandingImage, brandPalettes, contrastRatio, editableSettings, footerTextColor, isPublishedDestination, isPublishedNavigationDestination, needsNavigationReview, paletteErrors, settingsEmail,
   settingsHref, settingsPhone, settingsSocial, siteSettings, validateSettings,
 } = await server.ssrLoadModule('/src/lib/siteSettings.ts');
 
@@ -82,4 +82,49 @@ test('published settings project only approved fields and retain fixed Ghana ced
   assert.equal(result.contact.primaryApiKey, undefined);
   assert.deepEqual(result.navigation, [{ href: '/shop', label: 'Shop', mobile: false }]);
   assert.deepEqual(result.footer.helpLinks, [{ href: '/contact', label: 'Write', hidden: true }]);
+});
+
+test('legacy public navigation keeps the full ordered list and safe query destinations until publication', () => {
+  const legacy = [
+    { label: 'Filtered shop', href: '/shop?q=burgundy#results' },
+    ...Array.from({ length: 6 }, (_, index) => ({ label: 'Shop ' + index, href: '/shop' })),
+  ];
+  const unsafe = [
+    { label: 'Scheme', href: 'javascript:alert(1)' }, { label: 'Protocol relative', href: '//example.test' },
+    { label: 'Escaped path', href: '/%2fexample.test' }, { label: 'Private route', href: '/admin?next=shop' },
+  ];
+  const published = siteSettings({ navigation: [...legacy, ...unsafe] });
+  assert.deepEqual(published.navigation, legacy);
+  assert.deepEqual(editableSettings(published).navigation, legacy);
+  assert.equal(needsNavigationReview(published.navigation), true);
+  assert.ok(isPublishedNavigationDestination(legacy[0].href, [], []));
+  assert.ok(isPublishedNavigationDestination('/products/Klick_001?colour=black', [], []));
+  assert.ok(isPublishedNavigationDestination('/products/Klick%2B001?colour=black', [], []));
+  assert.ok(isPublishedNavigationDestination('/shop/?q=burgundy', [], []));
+  assert.equal(isPublishedNavigationDestination('/products/%2fcheckout', [], []), false);
+  assert.ok(isPublishedNavigationDestination('https://example.test/showroom', [], []));
+  assert.equal(isPublishedNavigationDestination('/terms?source=footer', [], []), false);
+  assert.equal(isPublishedNavigationDestination('https://shop.example.test/terms?src=nav', [], [], 'https://shop.example.test'), false);
+  assert.throws(() => validateSettings(published), /six links/);
+  assert.throws(() => validateSettings({ ...published, navigation: [legacy[0]] }), /approved destination/);
+});
+
+test('footer text uses AA contrast across presets and dark cream boundaries', () => {
+  assert.equal(footerTextColor('#818181', 50), '#808080');
+  for (const cream of ['#818181', '#7F7F7F', '#FFFFFF', '#000000', ...Object.values(brandPalettes).map(({ cream }) => cream)]) {
+    for (const opacity of [50, 70, 75]) {
+      assert.ok(contrastRatio(footerTextColor(cream, opacity), '#171717') >= 4.5, cream + ' at ' + opacity);
+    }
+  }
+});
+
+test('publication canonicalizes valid phone input and rejects invalid prefixes and lengths', () => {
+  const source = siteSettings({ contact: { phone: '024 123 4567', whatsapp: '0044 20 7946 0958' } });
+  assert.equal(source.contact.phone, '024 123 4567');
+  const saved = validateSettings(source);
+  assert.equal(saved.contact.phone, '+233241234567');
+  assert.equal(saved.contact.whatsapp, '442079460958');
+  for (const phone of ['-------', '+0044 20 7946 0958', '+233 024 123 4567', '+23324']) {
+    assert.throws(() => validateSettings({ ...source, contact: { ...source.contact, phone } }), /valid Ghanaian number/, phone);
+  }
 });

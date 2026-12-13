@@ -33,13 +33,13 @@ export default function Footer() {
         <div className="container-x grid gap-12 py-16 md:grid-cols-12">
           <div className="md:col-span-4">
             <Logo reversed />
-            <p className="mt-5 max-w-xs text-sm leading-relaxed text-cream/70">{settings.tagline}. Tailored suits, formalwear and accessories for the modern professional.</p>
+            <p className="mt-5 max-w-xs text-sm leading-relaxed text-[rgb(var(--c-footer-intro))]">{settings.tagline}. Tailored suits, formalwear and accessories for the modern professional.</p>
           </div>
           {(footer?.order ?? footerGroups).map((group) => (
             <div key={group} className={group === 'shop' ? 'md:col-span-2' : 'md:col-span-3'}>
               <p className={heading}>{footer?.headings?.[group] || footerHeadings[group]}</p>
               {group !== 'contact' ? <ul className="space-y-3">{viewLinks(group === 'shop' ? shopLinks : helpLinks)}</ul> : <>
-                <ul className="space-y-2 text-sm text-cream/75">
+                <ul className="space-y-2 text-sm text-[rgb(var(--c-footer-contact))]">
                   {contact.address && <li>{contact.address}</li>}
                   {contact.hours && <li>{contact.hours}</li>}
                   {contact.phone && <li>{preview ? contact.phone : <a className="hover:text-gold" href={`tel:${contact.phone.replace(/[\s()-]/g, '')}`}>{contact.phone}</a>}</li>}
@@ -58,7 +58,7 @@ export default function Footer() {
           ))}
         </div>
         <div className="border-t border-cream/15">
-          <div className="container-x flex flex-col gap-2 py-5 text-[11px] uppercase tracking-[0.14em] text-cream/50 md:flex-row md:justify-between">
+          <div className="container-x flex flex-col gap-2 py-5 text-[11px] uppercase tracking-[0.14em] text-[rgb(var(--c-footer-muted))] md:flex-row md:justify-between">
             <span>{footer?.copyright || `© ${new Date().getFullYear()} ${settings.brandName}`}</span>
             <span>All prices in Ghana cedis (GH₵)</span>
           </div>

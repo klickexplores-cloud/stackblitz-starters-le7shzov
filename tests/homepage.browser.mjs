@@ -49,7 +49,13 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   await addEditor(email);
   async function connect(activePort){
     const [port]=(await fs.readFile(activePort,'utf8')).split('\n');
-    const [tab]=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+    let tab;
+    for (let attempt = 0; attempt < 40 && !tab; attempt++) {
+      const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+      tab = targets.find(({ type }) => type === 'page');
+      if (!tab) await sleep(100);
+    }
+    assert.ok(tab, 'Chromium page target did not load');
     const ws=new WebSocket(tab.webSocketDebuggerUrl); await new Promise(resolve=>ws.addEventListener('open',resolve,{once:true}));
     const callbacks=new Map();
     const listeners=new Map();
@@ -248,6 +254,34 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await guest.text('Featured product fixture');
   }
   console.log('PASS guest sees branded fallback after unpublication or archival, with no draft text, and product row returns when restored.');
+  async function escape(browser) {
+    await browser.cmd('Page.bringToFront');
+    const key = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+    await browser.cmd('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key });
+    await browser.cmd('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+  }
+
+  await t.test('legacy navigation stays published until the administrator reviews it', async () => {
+    const legacy = [
+      { label: 'Filtered shop', href: '/shop?q=burgundy' },
+      ...Array.from({ length: 6 }, (_, index) => ({ label: 'Legacy link ' + index, href: '/shop' })),
+    ];
+    await put('site_settings/main', asFields({ status: 'published', brandName: 'Legacy store', navigation: legacy }));
+    await guest.metrics(1440);
+    await guest.wait("document.querySelector('header nav a[href=\"/shop?q=burgundy\"]')?.textContent === 'Filtered shop'", 'legacy guest links loaded');
+    const actual = await guest.evaluate("[...document.querySelectorAll('header nav[aria-label=Main] a')].map(a => ({ label: a.textContent, href: a.getAttribute('href') }))");
+    assert.deepEqual(actual, legacy);
+    await clickSelector(editor, 'nav a[href="/admin/settings"]');
+    await editor.text('Published navigation contains legacy links.');
+    await press(editor, 'Navigation');
+    await editor.wait("[...document.querySelectorAll('fieldset input')].some(input => input.value === 'Legacy link 5')", 'seventh legacy link remains editable');
+    await press(editor, 'Publish settings');
+    await press(editor, 'Confirm publish');
+    await editor.text('Use up to six links in each group.');
+    const live = await fetch(endpoint + 'site_settings/main').then((response) => response.json());
+    assert.equal(live.fields.navigation.arrayValue.values.length, legacy.length);
+  });
+
   await t.test('settings are private until published and previews are responsive and read-only', async () => {
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJ1cAAAAASUVORK5CYII=';
     const assetUrl = 'https://example.test/branding-image.png';
@@ -262,7 +296,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await put('site_settings/main', asFields({ status: 'published', brandName: 'Original store', tagline: 'Original tagline',
       navigation: [{ label: 'Shop all', href: '/shop' }], currency: 'GHS' }));
 
-    await clickSelector(editor, 'nav a[href="/admin/settings"]');
+    await editor.nav('/admin/settings');
     await editor.wait("location.pathname === '/admin/settings' && !!document.querySelector('main label input[value=\"Original store\"]')", 'settings loaded');
     await editor.field('Brand name', 'Reviewed store');
     await editor.field('Primary logo', 'settings-brand');
@@ -273,6 +307,8 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await press(editor, 'Confirm publish');
     await editor.text('4.5:1 contrast');
     await press(editor, 'Merlot');
+    await editor.field('Burgundy', '#000000');
+    await editor.field('Cream', '#818181');
     await editor.field('Heading typography', 'classic');
     await editor.field('Global button shape', 'soft');
     await press(editor, 'Navigation');
@@ -308,7 +344,12 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
         await editor.evaluate("document.querySelector('iframe').contentDocument.querySelector('button[aria-label=\"Open menu\"]').click()");
         await editor.wait(`(() => {const d = document.querySelector('iframe').contentDocument.querySelector('[role=dialog]');
           return d?.textContent.includes('Published terms') && !d.textContent.includes('Collections');})()`, 'custom mobile navigation');
-        await editor.evaluate("document.querySelector('iframe').contentDocument.querySelector('button[aria-label=\"Close menu\"]').click()");
+        await editor.wait("document.querySelector('iframe').contentDocument.activeElement?.getAttribute('aria-label') === 'Close menu'", 'focus enters preview menu');
+        await escape(editor);
+        await editor.wait(`(() => {
+          const page = document.querySelector('iframe').contentDocument;
+          return !page.querySelector('[role=dialog]') && page.activeElement?.getAttribute('aria-label') === 'Open menu';
+        })()`, 'Escape closes preview menu and restores focus');
       }
       await editor.evaluate("document.querySelector('iframe').contentDocument.querySelector('form').requestSubmit()");
       assert.equal(await editor.evaluate("location.pathname"), '/admin/settings');
@@ -330,6 +371,47 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     assert.equal(guestSettings.footer, true);
     assert.match(guestSettings.whatsapp, /^https:\/\/wa[.]me\/233241234567[?].*styling/);
 
+    const renderedContrast = await guest.evaluate(`(() => {
+      const footer = document.querySelector('footer');
+      const samples = [
+        footer.querySelector('.border-t span'),
+        footer.querySelector('p.text-sm'),
+        [...footer.querySelectorAll('a')].find(link => link.textContent === 'WhatsApp us'),
+      ];
+      const luminance = rgb => rgb.match(/[0-9]+/g).slice(0, 3).map(channel => Number(channel) / 255)
+        .map(channel => channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4)
+        .reduce((sum, channel, index) => sum + channel * [.2126, .7152, .0722][index], 0);
+      const background = luminance(getComputedStyle(footer).backgroundColor);
+      return samples.map(element => (luminance(getComputedStyle(element).color) + .05) / (background + .05));
+    })()`);
+    assert.ok(renderedContrast.every(value => value >= 4.5), JSON.stringify(renderedContrast));
+
+    await press(editor, 'Edit settings');
+    await press(editor, 'Navigation');
+    const longLabels = Array.from({ length: 6 }, (_, index) => 'W'.repeat(47) + index);
+    for (const [index, label] of longLabels.entries()) {
+      if (index >= 2) await press(editor, 'Add link');
+      await editor.field('Navigation link ' + (index + 1) + ' label', label);
+    }
+    await press(editor, 'Publish settings');
+    await press(editor, 'Confirm publish');
+    await editor.text('Website settings published.');
+    await guest.metrics(1440);
+    await guest.wait("document.querySelector('header nav')?.textContent.includes('WWWWWWWW')", 'guest long navigation loaded');
+    const desktopLabels = await guest.evaluate("[...document.querySelectorAll('header nav[aria-label=Main] a')].map(link => link.textContent)");
+    assert.deepEqual(desktopLabels, longLabels);
+    assert.ok(await guest.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'long desktop links fit the viewport');
+
+    await guest.metrics(390);
+    await clickSelector(guest, 'header button[aria-label="Open menu"]');
+    await guest.wait("document.activeElement?.getAttribute('aria-label') === 'Close menu'", 'public mobile focus enters the menu');
+    assert.ok(await guest.evaluate(`(() => {
+      const content = document.querySelector('[role=dialog] nav');
+      return content.scrollWidth <= content.clientWidth && content.textContent.includes(${JSON.stringify(longLabels[5])});
+    })()`), 'long mobile links fit the menu without truncation');
+    await escape(guest);
+    await guest.wait("!document.querySelector('[role=dialog]') && document.activeElement?.getAttribute('aria-label') === 'Open menu'", 'Escape closes the public mobile menu and restores focus');
+
     await put('pages/settings-policy', asFields({ status: 'draft', title: 'Terms fixture', slug: 'terms', body: 'Now private' }));
     await guest.wait("!document.querySelector('header a[href=\"/terms\"],footer a[href=\"/terms\"]')", 'unpublished terms hidden');
     await put('media/settings-brand', asFields({ status: 'draft', url: assetUrl, name: 'Brand fixture' }));
@@ -339,7 +421,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await press(editor, 'Reset branding');
     await editor.text('reset in the editor');
     const live = await fetch(endpoint + 'site_settings/main').then((response) => response.json());
-    assert.equal(live.fields.theme.mapValue.fields.burgundy.stringValue, '#64243A');
+    assert.equal(live.fields.theme.mapValue.fields.burgundy.stringValue, '#000000');
     await press(editor, 'Discard changes');
     await press(editor, 'Discard draft');
     await editor.text('Draft reset to the last published settings.');

@@ -59,15 +59,17 @@ service cloud.firestore {
         && (value.size() < 6 || settingsLink(value[5], navigation));
     }
 
-    function settingsPhone(value) {
-      return homeText(value, 26) && (value == '' || value.matches('^[+]?[0-9 ()-]{7,26}$'));
+    function settingsPhone(value, prefix) {
+      // Separate Ghana from the other country-code prefixes to keep one Rules regex.
+      return value is string && (value == '' || value.matches('^' + prefix
+        + '(233[1-9][0-9]{8}|[134-9][0-9]{7,14}|2[0-24-9][0-9]{6,13}|23[0-24-9][0-9]{5,12})$'));
     }
 
     function settingsContact(value) {
       return value is map && value.keys().hasOnly(['email', 'phone', 'whatsapp', 'address', 'hours'])
         && homeText(value.get('email', ''), 254)
         && (value.get('email', '') == '' || value.email.matches('^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$'))
-        && settingsPhone(value.get('phone', '')) && settingsPhone(value.get('whatsapp', ''))
+        && settingsPhone(value.get('phone', ''), '[+]') && settingsPhone(value.get('whatsapp', ''), '')
         && homeText(value.get('address', ''), 300) && homeText(value.get('hours', ''), 150);
     }
 

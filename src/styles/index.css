@@ -7,6 +7,9 @@
   --c-burgundy-dark: 61 22 31;
   --c-cream: 233 221 201;      /* #E9DDC9 */
   --c-gold: 198 161 91;        /* #C6A15B */
+  --c-footer-muted: 134 128 117;
+  --c-footer-intro: 170 162 148;
+  --c-footer-contact: 181 172 157;
   --c-ink: 23 23 23;           /* #171717 */
   --font-heading: "Cormorant Garamond", Georgia, serif;
   --font-body: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;

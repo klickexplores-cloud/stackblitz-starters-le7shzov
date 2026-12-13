@@ -8,8 +8,8 @@ export default function PreviewLink({ to, children, className, external, activeC
 }) {
   const readOnly = useContext(ReadOnlyLinks);
   if (readOnly) return <div className={className ?? activeClass?.({ isActive: false })}>{children}</div>;
-  if (activeClass) return <NavLink to={to} end className={activeClass} aria-label={label}>{children}</NavLink>;
+  if (activeClass && !external) return <NavLink to={to} end className={activeClass} aria-label={label}>{children}</NavLink>;
   return external
-    ? <a href={to} target="_blank" rel="noopener noreferrer" className={className} aria-label={label}>{children}</a>
+    ? <a href={to} target="_blank" rel="noopener noreferrer" className={className ?? activeClass?.({ isActive: false })} aria-label={label}>{children}</a>
     : <Link to={to} className={className} aria-label={label}>{children}</Link>;
 }

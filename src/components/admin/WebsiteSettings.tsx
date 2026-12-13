@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useBeforeUnload, useBlocker } from 'react-router-dom';
 import { PreviewSettings, useContent } from '../../context/ContentContext';
 import { defaultSettings } from '../../data/defaultSettings';
-import { siteSettings } from '../../lib/siteSettings';
+import { needsNavigationReview, siteSettings } from '../../lib/siteSettings';
 import { commitSettings, loadSettings, SettingsConflict, type SettingsWorkspace } from '../../services/siteSettings';
 import type { SiteSettings } from '../../types';
 import { renderSection } from '../home/sections';
@@ -104,9 +104,12 @@ export default function WebsiteSettings() {
   }
 
   const preview = siteSettings(value);
+  const reviewLegacyNavigation = !!opened && needsNavigationReview(siteSettings(opened.published.data()).navigation);
   const modal = confirmation === 'publish' ? {
     title: 'Publish website settings?',
-    body: 'These settings apply across the storefront. A private revision will store the previous settings.',
+    body: reviewLegacyNavigation
+      ? 'Publishing replaces the existing legacy navigation with the links shown in the editor. Review the link order and destinations before confirming. The previous settings will be archived privately.'
+      : 'These settings apply across the storefront. A private revision will store the previous settings.',
     action: 'Confirm publish', confirm: () => void save(true),
   } : confirmation === 'discard' ? {
     title: 'Discard the draft?', body: 'Replace the saved draft and unsaved changes with the last published settings.',
@@ -131,6 +134,9 @@ export default function WebsiteSettings() {
 
     {error && <p role="alert" className="rounded-lg border border-burgundy/30 bg-white p-3 text-sm text-burgundy">{error}</p>}
     {notice && <p role="status" className="rounded-lg border border-ink/10 bg-white p-3 text-sm">{notice}</p>}
+    {reviewLegacyNavigation && <p className="rounded-lg border border-ink/10 bg-white p-3 text-sm">
+      Published navigation contains legacy links. They stay on the storefront until you publish. In Navigation, review the destinations and reduce the list to six links before publishing.
+    </p>}
     {dirty && <p role="status" className="text-sm text-burgundy">Unsaved changes</p>}
     {!opened && (error ? <button type="button" className={adminButton} onClick={reload}>Retry</button> : <p role="status">Loading settings…</p>)}
     {opened && <>
