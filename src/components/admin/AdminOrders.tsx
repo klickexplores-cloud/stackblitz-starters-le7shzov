@@ -88,9 +88,10 @@ export default function AdminOrders() {
     const fields = new FormData(event.currentTarget);
     const id = text(fields.get('slug')).trim();
     const label = text(fields.get('label')).trim();
+    const cities = [...new Set(text(fields.get('cities')).split(',').map((value) => value.trim().toLowerCase()).filter(Boolean))];
     const fee = Math.round(Number(fields.get('fee')) * 100);
     const freeAbove = Math.round(Number(fields.get('freeAbove')) * 100);
-    if (!/^[a-z0-9-]{1,48}$/.test(id) || !label || ![fee, freeAbove].every((value) => Number.isSafeInteger(value) && value >= 0 && value <= 5000000)) {
+    if (!/^[a-z0-9-]{1,48}$/.test(id) || !label || !cities.length || cities.length > 12 || cities.some((city) => city.length > 80) || ![fee, freeAbove].every((value) => Number.isSafeInteger(value) && value >= 0 && value <= 5000000)) {
       setError('Enter a valid zone, delivery fee and free-delivery threshold.');
       return;
     }
@@ -99,11 +100,11 @@ export default function AdminOrders() {
       await runTransaction(database, async (transaction) => {
         const ref = doc(database, 'checkout_zones', id);
         const existing = (await transaction.get(ref)).data();
-        if (zoneEdit ? !existing || ['label', 'fee', 'freeAbove', 'enabled'].some((key) => existing[key] !== zoneEdit.data[key]) : !!existing) {
+        if (zoneEdit ? !existing || ['label', 'cities', 'fee', 'freeAbove', 'enabled'].some((key) => JSON.stringify(existing[key]) !== JSON.stringify(zoneEdit.data[key])) : !!existing) {
           throw new Error('That zone changed or already exists. Open the latest version before saving.');
         }
         if (!zoneEdit && zones.length >= 30) throw new Error('The test environment supports at most 30 zones.');
-        transaction.set(ref, { label, fee, freeAbove, enabled: fields.get('enabled') === 'on' });
+        transaction.set(ref, { label, cities, fee, freeAbove, enabled: fields.get('enabled') === 'on' });
       });
       setZoneEdit(undefined); setMessage('Delivery zone saved.');
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'The zone could not be saved.'); }
@@ -175,6 +176,8 @@ export default function AdminOrders() {
           <label className="text-sm">Delivery fee (GH₵)<input name="fee" type="number" min="0" step="0.01" className={adminInput} defaultValue={Number(zoneEdit?.data.fee ?? 0) / 100} required /></label>
           <label className="text-sm">Free delivery above (GH₵), 0 to disable<input name="freeAbove" type="number" min="0" step="0.01" className={adminInput} defaultValue={Number(zoneEdit?.data.freeAbove ?? 0) / 100} required /></label>
         </div>
+        <label className="block text-sm">Supported towns or cities, separated by commas<input name="cities" className={adminInput}
+          defaultValue={Array.isArray(zoneEdit?.data.cities) ? zoneEdit.data.cities.map(text).join(', ') : ''} required maxLength={960} /></label>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" defaultChecked={zoneEdit?.data.enabled !== false} /> Available at checkout</label>
         <div className="flex gap-2"><button className={adminPrimary} disabled={busy}>Save zone</button>
           {zoneEdit && <button type="button" className={adminButton} onClick={() => setZoneEdit(undefined)}>Add a different zone</button>}</div>

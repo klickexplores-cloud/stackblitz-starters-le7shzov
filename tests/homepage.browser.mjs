@@ -228,7 +228,10 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await browser.wait(`[...document.querySelectorAll('main button,dialog button')].some(b=>b.textContent.trim()===${JSON.stringify(label)}&&!b.disabled)`,label);
     await browser.click(label);
   };
-  const clickSelector=(browser,selector)=>browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const clickSelector = async (browser, selector) => {
+    await browser.wait(`!!document.querySelector(${JSON.stringify(selector)})`, selector);
+    return browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  };
   async function verifyPreview(width, label, crop) {
     await press(editor,label);
     await editor.wait(`(()=>{const f=document.querySelector('iframe');const image=f?.contentDocument?.querySelector('img');
@@ -525,8 +528,13 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
       };
       await space();
       await editor.wait("document.activeElement?.id === 'image-editor-title'", 'focus moves to the editor heading');
-      const nodes = (await editor.cmd('Accessibility.getFullAXTree')).nodes;
-      assert.ok(nodes.some((node) => node.role?.value === 'region' && node.name?.value === 'New image'));
+      let namedRegion = false;
+      for (let attempt = 0; attempt < 10 && !namedRegion; attempt++) {
+        const nodes = (await editor.cmd('Accessibility.getFullAXTree')).nodes;
+        namedRegion = nodes.some((node) => node.role?.value === 'region' && node.name?.value === 'New image');
+        if (!namedRegion) await sleep(50);
+      }
+      assert.ok(namedRegion, 'upload editor has an accessible name at ' + width);
       await editor.cmd('Input.dispatchKeyEvent', {type:'keyDown', key:'Tab', code:'Tab', windowsVirtualKeyCode:9});
       await editor.cmd('Input.dispatchKeyEvent', {type:'keyUp', key:'Tab', code:'Tab', windowsVirtualKeyCode:9});
       await editor.wait("document.activeElement?.textContent.trim() === 'Close upload editor'", 'close action follows heading');

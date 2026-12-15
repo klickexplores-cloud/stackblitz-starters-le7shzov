@@ -774,8 +774,9 @@ service cloud.firestore {
     match /checkout_zones/{id} {
       allow read: if isCheckoutWriter() || isAdministrator();
       allow create, update: if isAdministrator() && id.matches('^[a-z0-9-]{1,48}$')
-        && request.resource.data.keys().hasOnly(['label', 'fee', 'freeAbove', 'enabled'])
+        && request.resource.data.keys().hasOnly(['label', 'cities', 'fee', 'freeAbove', 'enabled'])
         && homeText(request.resource.data.label, 70) && request.resource.data.label.size() > 0
+        && request.resource.data.cities is list && request.resource.data.cities.size() >= 1 && request.resource.data.cities.size() <= 12
         && request.resource.data.fee is int && request.resource.data.fee >= 0 && request.resource.data.fee <= 5000000
         && request.resource.data.freeAbove is int && request.resource.data.freeAbove >= 0 && request.resource.data.freeAbove <= 5000000
         && request.resource.data.enabled is bool;

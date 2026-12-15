@@ -29,6 +29,9 @@ test('quotes ignore customer totals, use pesewas and reject stale prices and mal
   const quote = await orders.quote({ ...purchase, fee: 0, amount: 1 });
   assert.equal(quote.subtotal, 10025);
   assert.equal(quote.total, 11525);
+  await assert.rejects(orders.quote({ ...purchase, city: 'Tamale' }), { status:422 });
+  await assert.rejects(orders.create({ ...purchase, version: quote.version,
+    contact: { ...purchase.contact, city: 'Tamale' } }, guestKey(), 'fixture'), { status:422 });
   store.seed('products/checkout-jacket', { ...stockProduct, salePrice: 101.25 });
   await assert.rejects(orders.create({ ...purchase, version: quote.version }, guestKey(), 'fixture'), { status: 409 });
   store.seed('products/checkout-jacket', { ...stockProduct, colours: null });

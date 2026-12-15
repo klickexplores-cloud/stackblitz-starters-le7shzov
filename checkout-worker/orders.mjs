@@ -59,7 +59,7 @@ export class Orders {
       return guestOrder(row.data);
     };
     if (previous) return replay(previous);
-    const { quote, version, products, zone } = await priceCart(this.store, input);
+    const { quote, version, products, zone } = await priceCart(this.store, { ...input, city: details.city });
     if (input.version !== version) throw new CheckoutError(409, 'Your order changed. Request a new quote before paying.');
     const now = this.now();
     const rateId = await hash(String(Math.floor(now / 3_600_000)) + ':' + source);

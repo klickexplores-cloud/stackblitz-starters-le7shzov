@@ -24,6 +24,7 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
   const [token, setToken] = useState(existing);
   const [zones, setZones] = useState<DeliveryZone[]>([]);
   const [zone, setZone] = useState('');
+  const [city, setCity] = useState('');
   const [quote, setQuote] = useState<Quote>();
   const [order, setOrder] = useState<GuestOrder>();
   const [busy, setBusy] = useState(false);
@@ -74,7 +75,7 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
     setBusy(true);
     setMessage('');
     try {
-      setQuote(await checkoutRequest<Quote>('/quote', { lines: picks, zone }));
+      setQuote(await checkoutRequest<Quote>('/quote', { lines: picks, zone, city }));
       setQuotedCart(cartKey);
     } catch (failure) { setQuote(undefined); setMessage(issue(failure)); }
     finally { setBusy(false); }
@@ -153,7 +154,10 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
         <h2 className="text-2xl">Contact and delivery</h2>
         <div className="grid gap-4 sm:grid-cols-2">
           {contactFields.map(({ name, title, type, autoComplete, length }) => <label className="text-sm" key={name}>{title}
-            <input name={name} className="field mt-2" type={type ?? 'text'} autoComplete={autoComplete} maxLength={length} required />
+            <input name={name} className="field mt-2" type={type ?? 'text'} autoComplete={autoComplete} maxLength={length} required
+              {...(name === 'city' ? { value: city, onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+                setCity(event.target.value); setQuote(undefined);
+              } } : {})} />
           </label>)}
           <label className="text-sm">Ghana delivery zone
             <select name="zone" className="field mt-2" value={zone} required onChange={(event) => { setZone(event.target.value); setQuote(undefined); }}>
@@ -166,7 +170,7 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
         <label className="block text-sm">Delivery notes (optional)<textarea name="notes" maxLength={250} className="field mt-2" /></label>
         {message && <p role="alert" className="text-sm text-burgundy">{message}</p>}
         <div className="flex flex-wrap gap-3">
-          <button type="button" className="btn-pill" disabled={!zone || busy || blocked} onClick={() => void getQuote()}>Review final total</button>
+          <button type="button" className="btn-pill" disabled={!zone || !city.trim() || busy || blocked} onClick={() => void getQuote()}>Review final total</button>
           <button className="btn-solid" disabled={!confirmedQuote || busy || blocked}>Continue to Paystack</button>
           {token && <button type="button" className="btn-pill" onClick={() => setResume(true)}>Check payment status</button>}
         </div>

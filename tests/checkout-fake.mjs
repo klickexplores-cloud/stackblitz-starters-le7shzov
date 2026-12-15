@@ -6,10 +6,10 @@ export const stockProduct = {
   slug: 'checkout-jacket', name: 'Checkout jacket', status: 'published', price: 120, salePrice: 100.25,
   imageIds: ['browser-front'], sizes: [{ label: 'M', stock: 1 }], colours: [{ name: 'Black', hex: '#000000' }],
 };
-export const deliveryZone = { label: 'Accra', fee: 1500, freeAbove: 0, enabled: true };
+export const deliveryZone = { label: 'Accra', cities: ['accra'], fee: 1500, freeAbove: 0, enabled: true };
 export const deliveryContact = { name: 'Synthetic Shopper', email: 'synthetic@example.test', phone: '0240000000', address: 'Test Lane 1', city: 'Accra' };
 export const purchase = {
-  lines: [{ productId: 'checkout-jacket', size: 'M', colour: 'Black', quantity: 1 }], zone: 'accra', contact: deliveryContact,
+  lines: [{ productId: 'checkout-jacket', size: 'M', colour: 'Black', quantity: 1 }], zone: 'accra', city: 'Accra', contact: deliveryContact,
 };
 export const guestKey = () => crypto.randomUUID().replaceAll('-', '').repeat(2);
 

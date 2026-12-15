@@ -78,7 +78,10 @@ export async function priceCart(store, input) {
   }
   const [zone, ...products] = await Promise.all([store.get('checkout_zones/' + input.zone), ...ids.map((id) => store.get('products/' + id))]);
   const delivery = zone?.data;
-  if (delivery?.enabled !== true || !clean(delivery.label, 70) || !integer(delivery.fee, 0, maxTotal)
+  const city = clean(input.city, 80).toLowerCase();
+  if (!city || !Array.isArray(delivery?.cities) || delivery.cities.length > 12
+    || !delivery.cities.some((name) => clean(name, 80).toLowerCase() === city)
+    || delivery?.enabled !== true || !clean(delivery.label, 70) || !integer(delivery.fee, 0, maxTotal)
     || !integer(delivery.freeAbove, 0, maxTotal)) {
     throw new CheckoutError(422, 'Delivery to this location needs confirmation from our team.');
   }
