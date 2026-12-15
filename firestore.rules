@@ -634,7 +634,155 @@ service cloud.firestore {
         || exists(path) || getAfter(path).data == resource.data;
     }
 
+    function isCheckoutWriter() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/checkout_operators/$(request.auth.uid)).data.enabled == true;
+    }
+
+    function checkoutInventoryUnlocked(id) {
+      let path = /databases/$(database)/documents/checkout_stock/$(id);
+      return !exists(path) || get(path).data.count == 0;
+    }
+
+    function checkoutStockEdit(id) {
+      let path = /databases/$(database)/documents/checkout_stock/$(id);
+      let before = exists(path) ? get(path).data.count : 0;
+      let after = getAfter(path).data;
+      let orderPath = /databases/$(database)/documents/checkout_orders/$(after.orderId);
+      let order = getAfter(orderPath).data;
+      return id in order.productIds && (
+          (after.count == before + 1 && !exists(orderPath) && order.hold == 'held' && resource.data.status == 'published')
+          || (after.count == before - 1 && get(orderPath).data.hold == 'held' && order.hold == 'released'))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sizes', 'variantStock'])
+        && validProductSizeList(request.resource.data.sizes)
+        && validProductVariantList(request.resource.data.get('variantStock', []));
+    }
+
+    function validOrderCreate(id, value) {
+      return id.matches('^[a-f0-9]{64}$') && value.keys().hasOnly(['fingerprint', 'reference', 'quote',
+          'productIds', 'contact', 'payment', 'hold', 'fulfillment', 'authorization', 'cancelRequested',
+          'createdAt', 'expiresAt', 'nextAt'])
+        && value.reference.matches('^klick-[a-f0-9]{32}$')
+        && getAfter(/databases/$(database)/documents/checkout_refs/$(value.reference)).data.orderId == id
+        && value.quote.currency == 'GHS' && value.quote.total is int && value.quote.total > 0 && value.quote.total <= 5000000
+        && value.quote.lines is list && value.quote.lines.size() in [1,2,3,4,5,6,7,8,9,10]
+        && value.productIds is list && value.productIds.size() in [1,2,3]
+        && value.hold == 'held' && value.payment == 'pending' && value.fulfillment == 'unfulfilled'
+        && value.authorization == null && value.cancelRequested == false;
+    }
+
+    function validStaffOrderUpdate(id) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let event = getAfter(/databases/$(database)/documents/checkout_audit/$(after.staffEvent)).data;
+      return after.diff(before).affectedKeys().hasOnly(['fulfillment', 'refundReview', 'staffEvent', 'cancelRequested', 'authorization'])
+        && after.staffEvent != before.get('staffEvent', '')
+        && event.actor == request.auth.uid && event.order == id && event.at == request.time
+        && ((after.fulfillment == before.fulfillment)
+          || (before.payment == 'paid' && before.hold == 'sold' && (
+            (before.fulfillment == 'unfulfilled' && after.fulfillment == 'processing')
+            || (before.fulfillment == 'processing' && after.fulfillment == 'dispatched')
+            || (before.fulfillment == 'dispatched' && after.fulfillment == 'delivered'))))
+        && after.get('refundReview', false) is bool
+        && (after.get('refundReview', false) == before.get('refundReview', false) || before.payment in ['paid', 'review'])
+        && ((after.cancelRequested == before.cancelRequested && after.authorization == before.authorization)
+          || (event.action == 'cancel-requested' && before.payment == 'pending' && before.hold == 'held'
+            && !before.cancelRequested && after.cancelRequested == true && after.authorization == null));
+    }
+
+    function checkoutPaymentClaim(id, value) {
+      let claim = getAfter(/databases/$(database)/documents/checkout_paid/$(string(value.get('providerId', 0)))).data;
+      return value.providerId is int && value.providerId > 0 && claim.orderId == id && claim.reference == value.reference;
+    }
+
+    match /checkout_orders/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create: if isCheckoutWriter() && validOrderCreate(id, request.resource.data);
+      allow update: if (isCheckoutWriter()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['payment', 'hold', 'authorization',
+          'cancelRequested', 'nextAt', 'exception', 'paidAt', 'method', 'providerId'])
+        && request.resource.data.payment in ['pending', 'paid', 'review', 'failed', 'expired', 'cancelled']
+        && request.resource.data.hold in ['held', 'sold', 'released']
+        && (resource.data.hold == 'held' || request.resource.data.hold == resource.data.hold)
+        && !(resource.data.payment in ['paid', 'review'])
+        && (request.resource.data.payment != 'paid'
+          || (resource.data.hold == 'held' && request.resource.data.hold == 'sold'
+            && !resource.data.cancelRequested && checkoutPaymentClaim(id, request.resource.data)))
+        && (request.resource.data.hold != 'sold' || request.resource.data.payment == 'paid')
+        && (request.resource.data.hold != 'held' || request.resource.data.payment == 'pending'))
+        || (isAdministrator() && validStaffOrderUpdate(id));
+    }
+
+    match /checkout_stock/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['count', 'orderId'])
+        && request.resource.data.count is int && request.resource.data.count >= 0 && request.resource.data.count <= 999999
+        && validCheckoutStockTransition(id);
+    }
+
+    function validCheckoutStockTransition(id) {
+      let before = resource == null ? 0 : resource.data.count;
+      let next = request.resource.data;
+      let path = /databases/$(database)/documents/checkout_orders/$(next.orderId);
+      let order = getAfter(path).data;
+      return id in order.productIds && (
+        (next.count == before + 1 && !exists(path) && order.hold == 'held')
+        || (next.count == before - 1 && get(path).data.hold == 'held' && order.hold in ['sold', 'released']));
+    }
+
+    match /checkout_refs/{ref} {
+      allow get: if isCheckoutWriter();
+      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId'])
+        && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.orderId)).data.reference == ref;
+    }
+
+    match /checkout_paid/{id} {
+      allow get: if isCheckoutWriter();
+      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId', 'reference'])
+        && validCheckoutPaymentClaim(id);
+    }
+
+    function validCheckoutPaymentClaim(id) {
+      let claim = request.resource.data;
+      let order = getAfter(/databases/$(database)/documents/checkout_orders/$(claim.orderId)).data;
+      return order.reference == claim.reference && string(order.providerId) == id && order.payment in ['paid', 'review'];
+    }
+
+    match /checkout_events/{id} {
+      allow read, create, update: if isCheckoutWriter();
+    }
+
+    match /checkout_health/current {
+      allow get: if isCheckoutWriter();
+      allow create, update: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['at'])
+        && request.resource.data.at is int;
+    }
+
+    match /checkout_limits/{id} {
+      allow get, create, update: if isCheckoutWriter();
+    }
+
+    match /checkout_audit/{id} {
+      allow read: if isAdministrator();
+      allow create: if isCheckoutWriter()
+        || (isAdministrator() && request.resource.data.keys().hasOnly(['order', 'action', 'at', 'actor'])
+          && request.resource.data.actor == request.auth.uid && request.resource.data.at == request.time
+          && request.resource.data.action in ['processing', 'dispatched', 'delivered', 'refund-review', 'cancel-requested']
+          && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.order)).data.staffEvent == id);
+    }
+
+    match /checkout_zones/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isAdministrator() && id.matches('^[a-z0-9-]{1,48}$')
+        && request.resource.data.keys().hasOnly(['label', 'fee', 'freeAbove', 'enabled'])
+        && homeText(request.resource.data.label, 70) && request.resource.data.label.size() > 0
+        && request.resource.data.fee is int && request.resource.data.fee >= 0 && request.resource.data.fee <= 5000000
+        && request.resource.data.freeAbove is int && request.resource.data.freeAbove >= 0 && request.resource.data.freeAbove <= 5000000
+        && request.resource.data.enabled is bool;
+    }
+
     match /products/{productId} {
+      allow read: if isCheckoutWriter();
       allow create: if isAdministrator() && (
         (request.resource.data.status == 'draft' && (request.resource.data.get('slug', '') == ''
           || validNewProductSlug(request.resource.data.slug)))
@@ -643,8 +791,10 @@ service cloud.firestore {
       allow update: if isAdministrator() && (
         (request.resource.data.status in ['draft', 'archived']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
-        || (validProductPublication(productId, resource.data) && hasProductArchive(productId))
-      );
+        || (validProductPublication(productId, resource.data) && hasProductArchive(productId)
+          && (checkoutInventoryUnlocked(productId) || (sameStock(resource.data, request.resource.data)
+            && resource.data.get('colours', []) == request.resource.data.get('colours', []))))
+      ) || (isCheckoutWriter() && checkoutStockEdit(productId));
 
       match /stock_adjustments/{revision} {
         allow read: if isAdministrator();

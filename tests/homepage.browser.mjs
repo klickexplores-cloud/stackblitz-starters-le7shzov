@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer } from 'node:http';
 import { Readable } from 'node:stream';
+import { createCheckoutWorker } from '../checkout-worker/worker.mjs';
+import { checkoutEmulator, FakePaystack, deliveryZone, stockProduct } from './checkout-fake.mjs';
 import { createMediaHandler } from '../media-worker/worker.mjs';
 import { FakeCloudinary, png as mediaFixture, stagingStore } from './media-fake.mjs';
 import { spawn } from 'node:child_process';
@@ -35,6 +37,33 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   });
   await new Promise((resolve) => worker.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => worker.close(resolve)));
+  const checkoutOrigin = 'https://checkout-fixture.example.test';
+  let actualOrigin = '';
+  let checkoutTime = fixture;
+  const checkoutEnv = {
+    ...workerEnv, FIREBASE_CHECKOUT_WRITER_EMAIL: 'checkout-browser-' + fixture + '@example.test',
+    FIREBASE_CHECKOUT_WRITER_PASSWORD: 'isolated-checkout-writer-password', CHECKOUT_MODE: 'test',
+    CHECKOUT_STOREFRONT_ORIGIN: checkoutOrigin, CHECKOUT_RECOVERY_ENABLED: 'true',
+    CHECKOUT_RATE_SECRET: 'synthetic-checkout-rate-key-in-chromium', PAYSTACK_TEST_SECRET: 'sk_test_synthetic_browser_fixture',
+    PAYSTACK_ALLOW_LEGACY_SIGNATURE: 'true', CHECKOUT_ACCEPT_NEW: 'true',
+  };
+  const fakePayments = new FakePaystack();
+  const testCheckout = createCheckoutWorker({ database: checkoutEmulator(checkoutEnv), provider: fakePayments, now: () => checkoutTime });
+  const checkoutServer = createHttpServer(async (request, response) => {
+    try {
+      const headers = new Headers(request.headers);
+      if (headers.get('Origin') === actualOrigin) headers.set('Origin', checkoutOrigin);
+      const input = new Request(checkoutOrigin + request.url, { method: request.method, headers,
+        ...(request.method === 'POST' ? { body: Readable.toWeb(request), duplex: 'half' } : {}) });
+      const result = await testCheckout.fetch(input, checkoutEnv);
+      const outgoing = Object.fromEntries(result.headers);
+      if (outgoing['access-control-allow-origin'] === checkoutOrigin) outgoing['access-control-allow-origin'] = actualOrigin;
+      response.writeHead(result.status, outgoing);
+      response.end(Buffer.from(await result.arrayBuffer()));
+    } catch { response.writeHead(500).end(); }
+  });
+  await new Promise((resolve) => checkoutServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => checkoutServer.close(resolve)));
   Object.assign(process.env, {
     NODE_ENV: 'development',
     VITE_FIREBASE_USE_EMULATORS: 'true',
@@ -44,6 +73,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     VITE_FIREBASE_APP_ID: 'demo-app',
     VITE_NEWSLETTER_URL: '',
     VITE_TURNSTILE_SITE_KEY: '',
+    VITE_CHECKOUT_WORKER_URL: 'http://127.0.0.1:' + checkoutServer.address().port,
     VITE_MEDIA_WORKER_URL: 'http://127.0.0.1:' + worker.address().port,
   });
   const directory = await fs.mkdtemp(join(tmpdir(), 'klick-homepage-browser-'));
@@ -53,6 +83,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   t.after(() => vite.close());
   const origin = 'http://127.0.0.1:' + vite.httpServer.address().port;
   workerEnv.MEDIA_ALLOWED_ORIGINS = origin;
+  actualOrigin = origin;
   const rules=await fs.readFile('firestore.rules','utf8');
   assert.ok((await fetch(root+'/emulator/v1/projects/'+project+':securityRules',{method:'PUT',body:JSON.stringify({rules:{files:[{content:rules}]}})})).ok);
   t.after(() => fetch(root+'/emulator/v1/projects/'+project+'/databases/(default)/documents',{method:'DELETE'}));
@@ -577,6 +608,63 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     }
     assert.ok(await editor.evaluate("Array.from(document.querySelectorAll('button')).some(button=>button.textContent.includes('imported-object') && button.textContent.includes('Metadata needs review'))"));
     assert.ok(await editor.evaluate("document.querySelector('main')?.innerText.includes('Media Library')"));
+  });
+
+  await t.test('guest checkout confirms test payment and the private Orders dashboard updates fulfillment', async () => {
+    const writer = await fetch('http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo-key', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email:checkoutEnv.FIREBASE_CHECKOUT_WRITER_EMAIL, password:checkoutEnv.FIREBASE_CHECKOUT_WRITER_PASSWORD, returnSecureToken:true }),
+    });
+    assert.ok(writer.ok, await writer.clone().text());
+    await put('checkout_operators/' + (await writer.json()).localId, asFields({enabled:true}));
+    await put('checkout_zones/accra', asFields(deliveryZone));
+    await put('products/checkout-jacket', asFields({ ...stockProduct, categoryId:'browser-category', description:'Synthetic checkout jacket',
+      specs:[], featured:false, bestSeller:false, isNew:false }));
+    await testCheckout.scheduled(null, checkoutEnv);
+    const customer = await openBrowser('checkout-guest');
+    await customer.nav('/');
+    await customer.wait("!!document.querySelector('main')", 'storefront ready');
+    await customer.evaluate("localStorage.setItem('kec.cart.v1', JSON.stringify([{key:'checkout-jacket|M|Black',productId:'checkout-jacket',size:'M',colour:'Black',qty:1}]))");
+    await customer.nav('/checkout');
+    await customer.text('Contact and delivery');
+    for (const width of [390,1440]) {
+      await customer.metrics(width);
+      assert.ok(await customer.evaluate('document.documentElement.scrollWidth <= innerWidth'));
+    }
+    await customer.field('Full name','Synthetic Customer');
+    await customer.field('Email address','customer@example.test');
+    await customer.field('Telephone','0240000000');
+    await customer.field('Street address and landmark','Test Lane 1');
+    await customer.field('Town or city','Accra');
+    await customer.field('Ghana delivery zone','accra');
+    await press(customer,'Review final total');
+    await customer.text('115.25');
+    customer.on('Fetch.requestPaused', ({ requestId }) => void customer.cmd('Fetch.fulfillRequest', {
+      requestId, responseCode:200, responseHeaders:[{name:'Content-Type',value:'text/html'}],
+      body:Buffer.from('<h1>Synthetic hosted Paystack</h1>').toString('base64'),
+    }));
+    await customer.cmd('Fetch.enable', { patterns:[{urlPattern:'https://checkout.paystack.com/*'}] });
+    await press(customer,'Continue to Paystack');
+    await customer.text('Synthetic hosted Paystack');
+    const reference = [...fakePayments.attempts.keys()][0];
+    await customer.nav('/checkout/return?status=success');
+    await customer.text('Payment pending');
+    assert.equal(fakePayments.initializeCalls,1);
+    fakePayments.result(reference,{ status:'success', channel:'mobile_money' });
+    checkoutTime += 60_000;
+    await testCheckout.scheduled(null, checkoutEnv);
+    await customer.nav('/checkout/return');
+    await customer.text('Payment confirmed');
+    await customer.nav('/admin/orders');
+    await customer.wait("location.pathname === '/admin/login'", 'Orders access denied to guest');
+    await editor.nav('/admin/orders');
+    await editor.text(reference);
+    await editor.evaluate(`[...document.querySelectorAll('button')].find(b=>b.textContent.includes(${JSON.stringify(reference)})).click()`);
+    await editor.text('Synthetic Customer');
+    await press(editor,'Mark processing');
+    await editor.text('Fulfillment updated.');
+    await editor.metrics(390);
+    assert.ok(await editor.evaluate('document.documentElement.scrollWidth <= innerWidth'));
   });
 
 });

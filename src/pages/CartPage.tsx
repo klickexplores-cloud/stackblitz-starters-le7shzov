@@ -5,6 +5,7 @@ import { useSeo } from '../hooks/useSeo';
 import { money } from '../lib/format';
 import Img from '../components/common/Img';
 import { Empty } from '../components/common/ui';
+import { checkoutUrl } from '../services/checkout';
 
 export default function CartPage() {
   const { lines, subtotal, setQty, setColour, remove } = useCart();
@@ -66,7 +67,7 @@ export default function CartPage() {
           <dl className="mt-5 space-y-3 text-sm">
             <div className="flex justify-between"><dt>Subtotal</dt><dd>{money(subtotal)}</dd></div>
             <div className="flex justify-between text-ink/60"><dt>Delivery</dt><dd>Calculated at checkout</dd></div>
-            {threshold ? <p className="text-xs text-ink/60">{subtotal >= threshold ? 'You qualify for free delivery in Accra.' : `Add ${money(threshold - subtotal)} more for free delivery in Accra.`}</p> : null}
+            {!checkoutUrl && threshold ? <p className="text-xs text-ink/60">{subtotal >= threshold ? 'You qualify for free delivery in Accra.' : `Add ${money(threshold - subtotal)} more for free delivery in Accra.`}</p> : null}
             <div className="flex justify-between border-t border-ink/15 pt-4 text-base font-medium"><dt>Total</dt><dd>{money(subtotal)}</dd></div>
           </dl>
           {blocked

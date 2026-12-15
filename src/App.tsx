@@ -11,7 +11,10 @@ import ProductDetail from './pages/ProductDetail';
 import CartPage from './pages/CartPage';
 import InfoPage from './pages/InfoPage';
 import ContactPage from './pages/ContactPage';
-import { CheckoutPending, NotFound } from './pages/Misc';
+import { NotFound } from './pages/Misc';
+
+const Checkout = lazy(() => import('./pages/Checkout'));
+const AdminOrders = lazy(() => import('./components/admin/AdminOrders'));
 
 const AdminPage = lazy(() => import('./pages/AdminPage'));
 const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard'));
@@ -49,6 +52,7 @@ const router = createBrowserRouter(createRoutesFromElements(
       <Route path="products/create" element={<ProductEditor create />} />
       <Route path="products/edit/:id" element={<ProductEditor />} />
       <Route path="homepage" element={<HomepageBuilder />} />
+      <Route path="orders" element={<AdminOrders />} />
       <Route path="media" element={<MediaLibrary />} />
       <Route path="settings" element={<WebsiteSettings />} />
       <Route path="pages" element={<AdminPages />} />
@@ -61,7 +65,8 @@ const router = createBrowserRouter(createRoutesFromElements(
       <Route path="collections/:slug" element={catalogueRoute(<CollectionPage />)} />
       <Route path="products/:slug" element={catalogueRoute(<ProductDetail />, catalogue, 4)} />
       <Route path="cart" element={<CartPage />} />
-      <Route path="checkout" element={<CheckoutPending />} />
+      <Route path="checkout" element={<Checkout />} />
+      <Route path="checkout/return" element={<Checkout returned />} />
       <Route path="contact" element={<ContactPage />} />
       <Route path="about" element={infoRoute('about')} />
       <Route path="faq" element={infoRoute('faq')} />

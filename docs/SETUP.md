@@ -109,3 +109,7 @@ src/
   types/                                    shared TypeScript types
 ```
 In live mode, published storefront content is delivered through `ContentContext`. The original components, styles, typography and bundled logos are shared by Demo Mode and live mode.
+
+## Paystack test checkout
+
+See [isolated setup and activation gates](CHECKOUT.md).

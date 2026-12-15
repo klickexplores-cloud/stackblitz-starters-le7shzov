@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { createMockUserToken } from '@firebase/util';
+import { Orders } from '../checkout-worker/orders.mjs';
+import { hash } from '../checkout-worker/catalogue.mjs';
+import { checkoutEmulator, FakePaystack, guestKey, purchase, stockProduct, deliveryZone } from './checkout-fake.mjs';
 import { MediaLibrary } from '../media-worker/library.mjs';
 import { FakeCloudinary, png, stagingStore } from './media-fake.mjs';
 import { SubscriberWriter } from '../newsletter/firebase.mjs';
@@ -953,6 +956,70 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     await assert.rejects(library.allocate(actor, { name: 'After revocation', alt: '', folder: '', bytes: png.length, mime: 'image/png' }).then(async (next) =>
       library.accept(actor, token, next.grant, new Request('http://127.0.0.1/upload', { method: 'PUT', body: png, headers: { 'Content-Type': 'image/png' } }))), /revoked/);
     assert.equal(provider.assets.size, 2);
+  });
+
+  await t.test('checkout writer atomically reserves inventory and customer or revoked admin cannot read orders', async () => {
+    const writerId = 'checkout-worker';
+    await fixture('checkout_operators/' + writerId, { enabled: { booleanValue: true } });
+    const adminDb = client('checkout-reviewer');
+    await fixture('administrators/checkout-reviewer', { role: { booleanValue: true } });
+    const store = checkoutEmulator({ FIREBASE_PROJECT_ID: projectId, FIREBASE_API_KEY: 'demo-key' });
+    store.session = { token: createMockUserToken({ sub: writerId }, projectId), expiry: Date.now() + 60_000 };
+    const provider = new FakePaystack();
+    let now = Date.now();
+    const orders = new Orders(store, provider, () => now);
+    await setDoc(doc(adminDb, 'checkout_zones', 'accra'), deliveryZone);
+    await setDoc(doc(adminDb, 'products', 'checkout-jacket'), { ...stockProduct, status:'draft' });
+    const productRef = doc(adminDb, 'products', 'checkout-jacket');
+    const productFixture = {
+      status: { stringValue: 'published' }, name: { stringValue: stockProduct.name }, price: { integerValue: '120' },
+      createdAt: { timestampValue: '2024-01-01T00:00:00Z' },
+      salePrice: { doubleValue: 100.25 }, slug: { stringValue: stockProduct.slug },
+      imageIds: { arrayValue: { values: [{ stringValue: 'browser-front' }] } },
+      sizes: { arrayValue: { values: [{ mapValue: { fields: { label: { stringValue:'M' }, stock: { integerValue:'1' } } } }] } },
+      colours: { arrayValue: { values: [{ mapValue: { fields: { name: { stringValue:'Black' }, hex: { stringValue:'#000000' } } } }] } },
+    };
+    await fixture('products/checkout-jacket', productFixture);
+    const quote = await orders.quote(purchase);
+    const token = guestKey();
+    const reserved = await orders.create({ ...purchase, version: quote.version }, token, 'rules-check');
+    const id = await hash(token);
+    const orderRef = doc(adminDb, 'checkout_orders', id);
+    const reservedProduct = (await getDoc(productRef)).data();
+    assert.equal(reservedProduct.sizes[0].stock, 0);
+    assert.equal(reservedProduct.createdAt.toDate().toISOString(), '2024-01-01T00:00:00.000Z');
+    assert.equal((await getDoc(orderRef)).data().hold, 'held');
+    await denied(getDoc(doc(guest, 'checkout_orders', id)));
+    await denied(getDoc(doc(customer, 'checkout_orders', id)));
+    await denied(getDoc(doc(customer, 'checkout_refs', reserved.reference)));
+    await denied(updateDoc(doc(customer, 'products', 'checkout-jacket'), { sizes: [{label:'M',stock:3}] }));
+    await denied(updateDoc(doc(client(writerId), 'products', 'checkout-jacket'), { name: 'Checkout writer cannot change catalogue descriptions' }));
+    await denied(updateDoc(orderRef, { payment: 'paid' }));
+    await denied(setDoc(doc(customer, 'checkout_operators', 'customer'), { enabled: true }));
+    provider.result(reserved.reference, {status:'success', channel:'card'});
+    now += 60_000;
+    await orders.recover();
+    assert.equal((await getDoc(orderRef)).data().payment, 'paid');
+    const event = doc(collection(adminDb, 'checkout_audit'));
+    const batch = writeBatch(adminDb);
+    batch.update(orderRef, { staffEvent: event.id, fulfillment:'processing' });
+    batch.set(event, { order: id, actor:'checkout-reviewer', action:'processing', at:serverTimestamp() });
+    await batch.commit();
+    assert.equal((await getDoc(orderRef)).data().fulfillment, 'processing');
+    const extraIds = ['bulk-checkout-one', 'bulk-checkout-two', 'bulk-checkout-three'];
+    await Promise.all(extraIds.map((productId) => fixture('products/' + productId, productFixture)));
+    const maximum = { ...purchase, lines: extraIds.map((productId) => ({ ...purchase.lines[0], productId })) };
+    const maximumQuote = await orders.quote(maximum);
+    const maxToken = guestKey();
+    const maximumOrder = await orders.create({ ...maximum, version: maximumQuote.version }, maxToken, 'rules-check-max');
+    assert.equal(maximumOrder.payment, 'pending');
+    now += 900_000;
+    await orders.recover();
+    assert.equal((await orders.guest(maxToken, 'status')).payment, 'expired');
+    for (const productId of extraIds) assert.equal((await store.get('products/' + productId)).data.sizes[0].stock, 1);
+    await fixture('administrators/checkout-reviewer', { role: { booleanValue: false } });
+    await denied(getDoc(orderRef));
+    await denied(updateDoc(orderRef, { refundReview: true }));
   });
 
 });

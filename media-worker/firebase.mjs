@@ -110,8 +110,11 @@ export class MediaFirestore {
 
   // Preconditions match the exact snapshots read before a transition. A batch is atomic.
   async commit(puts) {
-    const writes = puts.map(({ path, data, previous }) => ({
-      update: { name: `${this.database}/${path}`, fields: encodeFields(data) },
+    const writes = puts.map(({ path, data, previous, verify, mask }) => ({
+      ...(verify ? { verify: `${this.database}/${path}` } : {
+        update: { name: `${this.database}/${path}`, fields: encodeFields(data) },
+      }),
+      ...(mask ? { updateMask: { fieldPaths: mask } } : {}),
       currentDocument: previous ? { updateTime: previous.updateTime } : { exists: false },
     }));
     const response = await this.request(this.base + ':commit', await this.writer(), 'POST', { writes });
