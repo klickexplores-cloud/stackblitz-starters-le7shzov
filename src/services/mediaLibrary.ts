@@ -1,4 +1,5 @@
 import { auth, firebaseRequested } from '../lib/firebase';
+import { normalizeManagedRecord } from '../lib/mediaRecords';
 
 export type CropRatio = 'original' | 'square' | 'portrait' | 'landscape';
 export interface ImageFrame { ratio: CropRatio; x: number; y: number }
@@ -16,11 +17,14 @@ interface AssetDetails {
 }
 export interface LibraryItem extends MediaDetails {
   id: string;
-  status: 'draft' | 'replacement' | 'published' | 'deletion-requested';
+  status: 'draft' | 'replacement' | 'published' | 'deletion-requested' | 'needs-review';
   revision: number;
   pending?: AssetDetails | null;
   active?: AssetDetails;
   rollback?: { until: number } | null;
+  approval?: boolean;
+  needsReview?: boolean;
+  updatedAt?: number;
 }
 export interface LibraryResult { items: LibraryItem[]; cursor: string; privateUploads: boolean }
 
@@ -48,6 +52,9 @@ async function credentials() {
   return { url: workerUrl, token: await auth.currentUser.getIdToken() };
 }
 
+export class MediaRequestError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
 async function mediaRequest(path: string, body?: object) {
   const { url, token } = await credentials();
   const response = await fetch(url + path, {
@@ -57,13 +64,18 @@ async function mediaRequest(path: string, body?: object) {
   });
   if (!response.ok) {
     const result = await response.json().catch(() => null);
-    throw new Error(typeof result?.error === 'string' ? result.error : 'The media service could not complete this action.');
+    throw new MediaRequestError(typeof result?.error === 'string' ? result.error : 'The media service could not complete this action.', response.status);
   }
   return response;
 }
 
 export async function listManagedMedia(cursor = ''): Promise<LibraryResult> {
-  return (await mediaRequest('/library' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''))).json();
+  const data = await (await mediaRequest('/library' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''))).json();
+  if (!Array.isArray(data?.items)) throw new Error('The media service returned an invalid library page.');
+  return {
+    items: data.items.map(normalizeManagedRecord).filter((item: LibraryItem | undefined) => item !== undefined),
+    cursor: typeof data.cursor === 'string' ? data.cursor : '', privateUploads: data.privateUploads === true,
+  };
 }
 export async function previewManagedMedia(id: string) {
   return (await mediaRequest('/preview/' + encodeURIComponent(id))).blob();
@@ -83,8 +95,11 @@ function payload(details: MediaDetails) {
 }
 
 type Action = 'edit' | 'publish' | 'rollback' | 'delete-request' | 'cancel-deletion';
-export async function changeManagedMedia(action: Action, item: LibraryItem, details?: MediaDetails): Promise<LibraryItem> {
-  return (await mediaRequest('/' + action + '/' + encodeURIComponent(item.id), { ...(details ? payload(details) : {}), revision: item.revision })).json();
+export async function changeManagedMedia(action: Action, item: Pick<LibraryItem, 'id' | 'revision'>, details?: MediaDetails): Promise<LibraryItem> {
+  const data = await (await mediaRequest('/' + action + '/' + encodeURIComponent(item.id), { ...(details ? payload(details) : {}), revision: item.revision })).json();
+  const record = normalizeManagedRecord(data);
+  if (!record) throw new Error('Refresh the library to load the saved image.');
+  return record;
 }
 
 export async function uploadManagedMedia(file: File, details: MediaDetails, progress: (value: number | null) => void,
@@ -103,8 +118,11 @@ export async function uploadManagedMedia(file: File, details: MediaDetails, prog
     upload.setRequestHeader('Content-Type', file.type);
     upload.upload.addEventListener('progress', (event) => { if (event.lengthComputable) progress(event.loaded / event.total); });
     upload.upload.addEventListener('load', () => progress(null));
-    upload.onload = () => upload.status === 201 ? resolve(upload.response) :
-      reject(new Error(upload.response?.error ?? 'The upload could not be verified. Refresh before retrying.'));
+    upload.onload = () => {
+      const record = upload.status === 201 ? normalizeManagedRecord(upload.response) : undefined;
+      if (record) resolve(record);
+      else reject(new MediaRequestError(upload.response?.error ?? 'The upload could not be verified. Refresh before retrying.', upload.status));
+    };
     upload.onerror = upload.ontimeout = upload.onabort = () => reject(new Error('The upload was interrupted. Refresh before retrying.'));
     upload.send(file);
   });

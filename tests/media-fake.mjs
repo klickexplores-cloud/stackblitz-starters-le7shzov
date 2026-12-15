@@ -29,6 +29,9 @@ export class FakeCloudinary {
     this.blobs.set(key, bytes);
     return this.checked(result, id, type, { format, bytes: bytes.length });
   }
+  async confirmPublic(asset) {
+    if (!await this.lookup(asset.publicId, 'upload')) throw new MediaError(502, 'Synthetic delivery failure.');
+  }
   async privateImage(asset) {
     const bytes = this.blobs.get('authenticated:' + asset.publicId);
     if (!bytes) throw new MediaError(404, 'Fake image missing.');

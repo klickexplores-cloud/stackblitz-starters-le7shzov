@@ -72,19 +72,48 @@ service cloud.firestore {
         || (isMediaWriter() && managedMedia(request.resource.data, id));
     }
 
+    function mediaApproval(value) {
+      return value == null || value is map && value.keys().hasOnly(['key', 'publicRevision'])
+        && value.key is string && value.key.matches('^[a-f0-9-]{36}$')
+        && homeText(value.publicRevision, 80);
+    }
+
+    function mediaApprovalTransition(id, next) {
+      let approval = next.get('approval', null);
+      let prior = resource == null ? null : resource.data.get('approval', null);
+      return prior == null && approval == null
+        || prior == null && approval != null && resource != null
+          && resource.data.get('pending', null) != null
+          && next.diff(resource.data).affectedKeys().hasOnly(['approval', 'actor'])
+        || prior != null && approval == null
+          && next.revision == resource.data.revision + 1
+          && next.get('pending', null) == null && next.status == 'published'
+          && next.published == getAfter(/databases/$(database)/documents/media/$(id)).data;
+    }
+
     match /media_library/{id} {
       allow read: if isAdministrator() || isMediaWriter();
       allow create, update: if isMediaWriter()
         && request.resource.data.keys().hasOnly(['name', 'alt', 'folder', 'crop', 'status', 'pending',
-          'active', 'published', 'rollback', 'actor', 'updatedAt', 'revision'])
+          'active', 'published', 'rollback', 'actor', 'updatedAt', 'revision', 'approval', 'lastPublishedRevision'])
         && request.resource.data.status in ['draft', 'published', 'replacement', 'deletion-requested']
         && request.resource.data.revision is int && request.resource.data.revision > 0
+        && mediaApproval(request.resource.data.get('approval', null))
+        && mediaApprovalTransition(id, request.resource.data)
         && hasAdministratorRole(request.resource.data.actor);
     }
 
     match /media_upload_grants/{id} {
       allow read: if isMediaWriter() || isAdministrator();
       allow create, update: if isMediaWriter();
+    }
+
+    match /media_upload_slots/{id} {
+      allow read: if isMediaWriter() && id in ['0', '1'];
+      allow create, update: if isMediaWriter() && id in ['0', '1']
+        && request.resource.data.keys().hasOnly(['grant', 'until'])
+        && request.resource.data.grant is string && request.resource.data.grant.matches('^[a-f0-9-]{36}$')
+        && request.resource.data.until is int && request.resource.data.until >= 0;
     }
 
     match /media_rate/{id} {
@@ -97,7 +126,7 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly(['id', 'action', 'actor', 'at', 'assetId',
           'previous', 'privateAsset', 'previousDraft', 'grant', 'references'])
         && request.resource.data.action in ['upload-failed', 'upload-accepted', 'edited',
-          'published', 'rolled-back', 'deletion-requested', 'deletion-blocked', 'deletion-cancelled'];
+          'publication-approved', 'published', 'rolled-back', 'deletion-requested', 'deletion-blocked', 'deletion-cancelled'];
     }
 
     // The only versions collection group is the private page publication history.

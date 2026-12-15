@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createMediaHandler } from '../media-worker/worker.mjs';
 import { CloudinaryImages, maxBytes } from '../media-worker/cloudinary.mjs';
-import { MediaFirestore } from '../media-worker/firebase.mjs';
+import { MediaError, MediaFirestore } from '../media-worker/firebase.mjs';
+import { readBody, inventoryReferences } from '../media-worker/library.mjs';
 import { privateDeliveryVerified, verifyPrivateDelivery } from '../media-worker/private-proof.mjs';
 import { FakeCloudinary, FakeMediaDatabase, png } from './media-fake.mjs';
 
@@ -20,7 +21,7 @@ function setup() {
     method, headers: {
       Origin: requestOrigin, ...(token ? { Authorization: 'Bearer ' + token } : {}),
       ...(body && { 'Content-Type': method === 'PUT' ? 'image/png' : 'application/json' }),
-    }, body: method === 'PUT' ? body : body === undefined ? undefined : JSON.stringify(body),
+    }, ...(body instanceof ReadableStream ? { duplex: 'half' } : {}), body: method === 'PUT' ? body : body === undefined ? undefined : JSON.stringify(body),
   }), env);
   const grant = async (input = file) => {
     const result = await call('/grant', 'POST', input);
@@ -164,17 +165,28 @@ test('deletion review checks published, draft and archived references and never 
 test('staging evidence requires successful signed delivery and denial of unsigned originals and derivatives', async () => {
   const { provider, upload } = setup();
   const record = await upload();
-  const env = { CLOUDINARY_API_SECRET: 'synthetic', CLOUDINARY_CLOUD_NAME: provider.cloud, CLOUDINARY_MEDIA_PREFIX: 'fixtures' };
+  const env = {
+    CLOUDINARY_API_SECRET: 'synthetic', CLOUDINARY_CLOUD_NAME: provider.cloud, CLOUDINARY_MEDIA_PREFIX: 'fixtures',
+    CLOUDINARY_API_KEY: '123456789', FIREBASE_API_KEY: 'fixture-key', FIREBASE_PROJECT_ID: 'demo-proof',
+    FIREBASE_MEDIA_WRITER_EMAIL: 'writer@example.test', MEDIA_ALLOWED_ORIGINS: origin, MEDIA_ENVIRONMENT: 'staging',
+    MEDIA_PROOF_SIGNING_KEY: 'local-synthetic-signing-material-only',
+    MEDIA_WORKER_DEPLOYMENT: 'staging-release-example-001', MEDIA_DELIVERY_POLICY: 'authenticated-originals-and-derivatives-v2',
+  };
   const now = Date.now();
   let probes = 0;
   const evidence = await verifyPrivateDelivery(env, provider, record.pending.publicId, async () => {
     probes++;
     return new Response(null, { status: 404 });
   }, now);
-  assert.equal(probes, 12);
+  assert.equal(probes, 16);
   assert.equal(await privateDeliveryVerified({ ...env, CLOUDINARY_PRIVATE_PROOF: evidence }, now), true);
   assert.equal(await privateDeliveryVerified({ ...env, CLOUDINARY_PRIVATE_PROOF: evidence, CLOUDINARY_MEDIA_PREFIX: 'other' }, now), false);
-  assert.equal(await privateDeliveryVerified({ ...env, CLOUDINARY_PRIVATE_PROOF: evidence }, now + 31 * 86_400_000), false);
+  assert.equal(await privateDeliveryVerified({ ...env, CLOUDINARY_PRIVATE_PROOF: evidence }, now + 7 * 86_400_000), false);
+  assert.equal(await privateDeliveryVerified(env, now), false);
+  for (const [key, value] of Object.entries({
+    FIREBASE_PROJECT_ID: 'other-project', MEDIA_ENVIRONMENT: 'production', MEDIA_WORKER_DEPLOYMENT: 'other-release-example-002',
+    MEDIA_ALLOWED_ORIGINS: 'https://other.example.test', CLOUDINARY_API_KEY: '98765', CLOUDINARY_API_SECRET: 'rotated-local-secret', MEDIA_DELIVERY_POLICY: 'other',
+  })) assert.equal(await privateDeliveryVerified({ ...env, [key]: value, CLOUDINARY_PRIVATE_PROOF: evidence }, now), false, key);
   await assert.rejects(verifyPrivateDelivery(env, provider, record.pending.publicId,
     async () => new Response(png, { status: 200 }), now), /not conclusively denied/);
 });
@@ -244,4 +256,135 @@ test('migration dry run exports stable IDs and original URLs without changing st
   assert.equal(preview.orphanCandidates[0].grant, 'abandoned');
   assert.deepEqual(database.records, before);
   assert.equal(provider.assets.size, 0);
+});
+
+test('publication commits approval before delivery and recovers after provider and final commit failures', async () => {
+  const { database, provider, upload, call, publish } = setup();
+  const record = await upload();
+  const path = '/publish/' + record.id;
+  const revision = { revision: record.revision };
+  const commit = database.commit.bind(database);
+  database.commit = async (writes) => {
+    if (writes.some(({ data }) => data.action === 'publication-approved')) throw new Error('Approval storage interrupted.');
+    return commit(writes);
+  };
+  assert.equal((await call(path, 'POST', revision)).status, 503);
+  assert.equal(provider.uploads, 1);
+  assert.equal(await database.get('media/' + record.id), null);
+  database.commit = commit;
+  provider.fail = true;
+  assert.equal((await call(path, 'POST', revision)).status, 502);
+  const approved = await database.get('media_library/' + record.id);
+  assert.ok(approved.data.approval);
+  assert.equal(await database.get('media/' + record.id), null);
+  assert.equal((await call('/edit/' + record.id, 'POST', { ...details, ...revision })).status, 409);
+  provider.fail = false;
+  const confirmPublic = provider.confirmPublic.bind(provider);
+  provider.confirmPublic = async () => { throw new MediaError(502, 'Delivery is not yet available.'); };
+  assert.equal((await call(path, 'POST', revision)).status, 502);
+  assert.equal(await database.get('media/' + record.id), null);
+  provider.confirmPublic = confirmPublic;
+  database.commit = async (writes) => {
+    if (writes.some(({ data }) => data.action === 'published')) throw new Error('Final storage interrupted.');
+    return commit(writes);
+  };
+  assert.equal((await call(path, 'POST', revision)).status, 503);
+  assert.equal(await database.get('media/' + record.id), null);
+  assert.equal([...provider.assets.values()].filter((asset) => asset.type === 'upload').length, 1);
+  database.commit = commit;
+  const published = await publish(record);
+  assert.equal((await publish(record)).revision, published.revision);
+  assert.equal(provider.assets.size, 2);
+  assert.equal([...database.records.values()].filter(({ data }) => data.action === 'publication-approved').length, 1);
+});
+
+test('revocation prevents provider work, competing publication finishes once and a failed replacement keeps live media', async () => {
+  const { database, provider, upload, call, publish } = setup();
+  const record = await upload();
+  const path = '/publish/' + record.id;
+  const revision = { revision: record.revision };
+  const privateImage = provider.privateImage.bind(provider);
+  provider.privateImage = async (...args) => {
+    const image = await privateImage(...args);
+    database.roles.set('administrator', false);
+    return image;
+  };
+  assert.equal((await call(path, 'POST', revision)).status, 403);
+  assert.equal(provider.assets.size, 1);
+  assert.equal(await database.get('media/' + record.id), null);
+  provider.privateImage = privateImage;
+  database.roles.set('administrator', true);
+  const concurrent = await Promise.all([call(path, 'POST', revision), call(path, 'POST', revision, 'other-admin')]);
+  assert.ok(concurrent.some(({ status }) => status === 200));
+  const live = await publish(record);
+  assert.equal(live.revision, record.revision + 1);
+  assert.equal(provider.assets.size, 2);
+  assert.equal([...database.records.values()].filter(({ data }) => data.action === 'published').length, 1);
+  const old = await database.get('media/' + record.id);
+  const replacement = await upload({ ...file, id: record.id, revision: live.revision });
+  provider.fail = true;
+  assert.equal((await call(path, 'POST', { revision: replacement.revision })).status, 502);
+  assert.deepEqual(await database.get('media/' + record.id), old);
+});
+
+test('upload deadlines, interrupted bodies and concurrent reservations prevent extra provider transfers', async () => {
+  const { provider, database, call, grant, advance } = setup();
+  const waitForClaim = async (key) => {
+    for (let n = 0; n < 40; n++) {
+      if ((await database.get('media_upload_grants/' + key)).data.state === 'processing') return;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.fail('The transfer did not reserve a slot.');
+  };
+  const transfer = async () => {
+    const { grant: key } = await grant();
+    let controller;
+    const body = new ReadableStream({ start(stream) { controller = stream; } });
+    const result = call('/upload/' + key, 'PUT', body);
+    await waitForClaim(key);
+    return { controller, result };
+  };
+  const first = await transfer(), second = await transfer();
+  const third = await grant();
+  assert.equal((await call('/upload/' + third.grant, 'PUT', png)).status, 429);
+  advance(301_000);
+  first.controller.enqueue(png);
+  first.controller.close();
+  second.controller.error(new Error('Synthetic network disconnect.'));
+  assert.equal((await first.result).status, 408);
+  assert.equal((await second.result).status, 400);
+  assert.equal(provider.uploads, 0);
+  await transfer().then(async ({ controller, result }) => {
+    controller.enqueue(png);
+    controller.close();
+    assert.equal((await result).status, 201);
+  });
+  let cancelled = false;
+  const stalled = new ReadableStream({ pull() {}, cancel() { cancelled = true; } });
+  await assert.rejects(readBody({ headers: new Headers(), body: stalled }, 32, { deadline: Date.now() + 25 }), { status: 408 });
+  assert.equal(cancelled, true);
+});
+
+test('revision checks reject both an outdated edit and replacement directly at the Worker', async () => {
+  const { upload, call } = setup();
+  const original = await upload();
+  const url = '/edit/' + original.id;
+  const current = await call(url, 'POST', { ...details, revision: original.revision }, 'other-admin');
+  assert.equal(current.status, 200);
+  assert.equal((await call(url, 'POST', { ...details, revision: original.revision })).status, 409);
+  assert.equal((await call('/grant', 'POST', { ...file, id: original.id, revision: original.revision })).status, 409);
+});
+
+test('legacy HTML and Cloudinary derivatives count as references and oversized scans fail closed', async () => {
+  const { database } = setup();
+  const url = 'https://res.cloudinary.com/klick-review/image/upload/v12/studio/photo.jpg';
+  database.seed('pages/legacy', { body: '<img src="' + url + '?source=legacy&amp;width=180">' });
+  database.seed('page_publication_archives/old/versions/1', {
+    body: '<picture><source srcset="https://res.cloudinary.com/klick-review/image/upload/c_fill,w_320/v12/studio/photo.webp 320w"></picture>',
+  });
+  assert.deepEqual(await inventoryReferences(database, 'administrator', 'legacy-photo', url), [
+    'pages/legacy', 'page_publication_archives/old/versions/1',
+  ]);
+  for (let i = 0; i < 650; i++) database.seed('products/fixture-' + i, {});
+  await assert.rejects(inventoryReferences(database, 'administrator', 'legacy-photo', url), { status: 409 });
 });

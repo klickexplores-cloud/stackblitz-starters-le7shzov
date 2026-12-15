@@ -162,10 +162,21 @@ export class CloudinaryImages {
     return `https://res.cloudinary.com/${this.cloud}/image/upload/${this.path(asset)}`;
   }
 
+  async confirmPublic(asset) {
+    const response = await this.fetcher(this.publicUrl(asset), {
+      method: 'HEAD', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok || formats[response.headers.get('Content-Type')?.split(';', 1)[0]] !== asset.format) {
+      throw new MediaError(502, 'The approved image is not yet available for delivery. Resume publication shortly.');
+    }
+  }
+
   async privateImage(asset, thumbnail = false) {
-    if (asset.type !== 'authenticated') throw new MediaError(422, 'Only private images can be previewed here.');
+    if (asset.type !== 'authenticated' || !asset.publicId.startsWith(this.prefix + '/drafts/')) {
+      throw new MediaError(422, 'Only private images can be previewed here.');
+    }
     const path = this.path(asset);
-    const transformation = thumbnail ? 'c_limit,w_320' : '';
+    const transformation = thumbnail === 'crop' ? 'c_fill,ar_1:1,w_320' : thumbnail ? 'c_limit,w_320' : '';
     const signedPath = transformation ? transformation + '/' + path : path;
     const digest = await hash('SHA-1', signedPath + this.env.CLOUDINARY_API_SECRET);
     const signature = btoa(String.fromCharCode(...digest)).replace(/\+/g, '-').replace(/\//g, '_').slice(0, 8);

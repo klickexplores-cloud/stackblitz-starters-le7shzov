@@ -89,7 +89,9 @@ export function createMediaHandler({ database, provider, now, privateVerified = 
         if (!Object.hasOwn(formats, mime)) throw new MediaError(502, 'Private preview format is unsupported.');
         headers.set('Content-Type', mime);
         headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
-        return new Response(await readBody(upstream, maxBytes), { headers });
+        const body = await readBody(upstream, maxBytes);
+        await store.administrator(token);
+        return new Response(body, { headers });
       }
       if (request.headers.get('Content-Type')?.split(';', 1)[0] !== 'application/json') throw new MediaError(415, 'Expected JSON.');
       let input;

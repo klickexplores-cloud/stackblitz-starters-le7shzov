@@ -1,17 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ImagePlus } from 'lucide-react';
 import { useContent } from '../../context/ContentContext';
-import { mediaSrc } from '../../lib/media';
+import { normalizeLegacyRecord } from '../../lib/mediaRecords';
 import {
   changeManagedMedia, downloadMediaInventory, defaultFrames, imageRatios, imageTypes, listManagedMedia, mediaServiceConfigured,
-  previewManagedMedia, uploadManagedMedia, type CropRatio, type LibraryItem, type MediaDetails,
+  previewManagedMedia, uploadManagedMedia, MediaRequestError, type CropRatio, type LibraryItem, type MediaDetails,
 } from '../../services/mediaLibrary';
 import AdminConfirm from './AdminConfirm';
 import { adminButton, adminInput, adminPrimary } from './AdminShell';
 import CollectionImageEditor from './CollectionImageEditor';
 
 const blank: MediaDetails = { name: '', alt: '', folder: '', crop: defaultFrames };
-const labels = { draft: 'Draft', published: 'Published', replacement: 'Replacement draft', 'deletion-requested': 'Deletion requested', legacy: 'Existing' };
+const labels = { draft: 'Draft', published: 'Published', replacement: 'Replacement draft', 'deletion-requested': 'Deletion requested', legacy: 'Existing', 'needs-review': 'Needs review' };
 const frameRatios = { original: undefined, square: '1 / 1', portrait: '4 / 5', landscape: '3 / 2' };
 type Filter = keyof typeof labels | 'all';
 type Action = 'publish' | 'rollback' | 'delete-request' | 'cancel-deletion';
@@ -59,18 +59,25 @@ export default function MediaLibrary() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState<Action>();
+  const [opened, setOpened] = useState<LibraryItem>();
+  const [serverConflict, setServerConflict] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const editorHeading = useRef<HTMLHeadingElement>(null);
+  const legacy = Object.entries(media).map(([id, asset]) => normalizeLegacyRecord(id, asset));
   const item = items.find((entry) => entry.id === selected);
   const visible = [
     ...items,
-    ...Object.values(media).filter(({ id }) => !items.some((entry) => entry.id === id))
-      .map((asset) => ({ id: asset.id, name: asset.name || asset.id, alt: asset.alt ?? '', folder: asset.folder ?? '', status: 'legacy' as const, pending: null })),
+    ...legacy.filter(({ id }) => !items.some((entry) => entry.id === id)),
   ];
   const folders = Array.from(new Set(visible.map((entry) => entry.folder).filter(Boolean))).sort();
   const displayed = visible.filter((entry) => (filter === 'all' || entry.status === filter) && (!folder || entry.folder === folder)
     && `${entry.name} ${entry.alt} ${entry.folder}`.toLowerCase().includes(search.trim().toLowerCase()));
   const frame = value.crop[viewport];
-  const selectedMedia = selected ? media[selected] : undefined;
-  const source = fileUrl || (item?.pending ? privateUrl : mediaSrc(selectedMedia, 800));
+  const selectedMedia = legacy.find(({ id }) => id === selected);
+  const source = fileUrl || (opened?.pending ? privateUrl : selectedMedia?.url);
+  const conflict = serverConflict || (!!opened && item?.revision !== opened.revision) || (!!selected && !opened && !!item);
+  const approval = !!item?.approval;
 
   async function refresh(after = '') {
     if (!mediaServiceConfigured) return;
@@ -96,16 +103,16 @@ export default function MediaLibrary() {
   }, [file]);
   useEffect(() => {
     setPrivateUrl('');
-    if (!item?.pending || !uploads) return;
+    if (!opened?.pending || !uploads || conflict) return;
     let active = true;
     let url = '';
-    previewManagedMedia(item.id).then((blob) => {
+    previewManagedMedia(opened.id).then((blob) => {
       if (!active) return;
       url = URL.createObjectURL(blob);
       setPrivateUrl(url);
     }).catch((failure: Error) => { if (active) setError(failure.message); });
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [item, uploads]);
+  }, [opened, uploads, conflict]);
 
   function choose(id?: string) {
     setSelected(id);
@@ -113,40 +120,46 @@ export default function MediaLibrary() {
     setMessage('');
     setError('');
     const record = items.find((entry) => entry.id === id);
-    const existing = id ? media[id] : undefined;
-    setValue(record ?? (existing ? { name: existing.name || existing.id, alt: existing.alt ?? '', folder: existing.folder ?? '', crop: defaultFrames } : blank));
+    const existing = legacy.find((entry) => entry.id === id);
+    setOpened(record);
+    setServerConflict(false);
+    setValue(record ?? existing ?? blank);
   }
 
   function apply(next: LibraryItem) {
     setItems((previous) => [next, ...previous.filter(({ id }) => id !== next.id)]);
     setSelected(next.id);
+    setOpened(next);
+    setServerConflict(false);
+    setAdding(false);
     setValue(next);
   }
 
   async function upload() {
-    if (!file || busy || !uploads) return;
+    if (!file || busy || !uploads || conflict || approval) return;
     setBusy(true);
     setError('');
     setMessage('');
     setProgress(0);
     try {
-      const next = await uploadManagedMedia(file, value, setProgress, selected ? { id: selected, revision: item?.revision ?? 0 } : undefined);
+      const next = await uploadManagedMedia(file, value, setProgress, selected ? { id: selected, revision: opened?.revision ?? 0 } : undefined);
       apply(next);
       setFile(undefined);
       setMessage(next.status === 'replacement' ? 'Replacement saved privately. The current image remains published.' : 'Verified image saved as a private draft.');
     } catch (failure) {
+      if (failure instanceof MediaRequestError && failure.status === 409) setServerConflict(true);
       setError(failure instanceof Error ? failure.message : 'The upload did not finish.');
     } finally { setProgress(undefined); setBusy(false); }
   }
 
   async function change(action: 'edit' | Action) {
-    if (!item || busy) return;
+    if (!opened || busy || conflict || (approval && action !== 'publish')) return;
     setConfirm(undefined);
     setBusy(true);
     setError('');
     setMessage('');
     try {
-      apply(await changeManagedMedia(action, item, action === 'edit' ? value : undefined));
+      apply(await changeManagedMedia(action, opened, action === 'edit' ? value : undefined));
       setMessage({
         edit: 'Media details saved. Publish to update the storefront.',
         publish: 'Image published.',
@@ -155,13 +168,16 @@ export default function MediaLibrary() {
         'cancel-deletion': 'Deletion review cancelled.',
       }[action]);
     } catch (failure) {
+      if (failure instanceof MediaRequestError && failure.status === 409) setServerConflict(true);
+      if (action === 'publish') await refresh();
       setError(failure instanceof Error ? failure.message : 'The media change did not finish.');
     } finally { setBusy(false); }
   }
 
-  const detailChanged = !!item && (value.name !== item.name || value.alt !== item.alt || value.folder !== item.folder
-    || JSON.stringify(value.crop) !== JSON.stringify(item.crop));
-  const detailsDisabled = busy || item?.status === 'deletion-requested';
+  const detailChanged = !!opened && (value.name !== opened.name || value.alt !== opened.alt || value.folder !== opened.folder
+    || JSON.stringify(value.crop) !== JSON.stringify(opened.crop));
+  const confirmDiscard = () => !file && !detailChanged || window.confirm('Discard your unsaved image changes?');
+  const detailsDisabled = busy || conflict || approval || opened?.status === 'deletion-requested' || opened?.status === 'needs-review';
   return <div className="min-w-0 space-y-6">
     <header className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="text-4xl font-semibold">Media Library</h1>
@@ -174,7 +190,12 @@ export default function MediaLibrary() {
             downloadMediaInventory().catch((failure: Error) => setError(failure.message)).finally(() => setBusy(false));
           }}>Export migration dry run</button>
         </>}
-        <button className={adminPrimary} disabled={!uploads || busy} onClick={() => choose()}>
+        <button ref={addButton} className={adminPrimary} disabled={!uploads || busy} onClick={() => {
+          if (!confirmDiscard()) return;
+          choose();
+          setAdding(true);
+          editorHeading.current?.focus();
+        }}>
           <ImagePlus size={16} aria-hidden /> Add image
         </button>
       </div>
@@ -197,10 +218,9 @@ export default function MediaLibrary() {
         </div>
         <ul className="grid grid-cols-2 gap-3 md:grid-cols-3">
           {displayed.map((entry) => {
-            const stored = media[entry.id];
-            const image = mediaSrc(stored, 320);
+            const image = legacy.find(({ id }) => id === entry.id)?.thumbnail;
             return <li key={entry.id} className="min-w-0">
-              <button type="button" onClick={() => choose(entry.id)} disabled={busy}
+              <button type="button" onClick={() => { if (confirmDiscard()) { setAdding(false); choose(entry.id); } }} disabled={busy}
                 aria-pressed={selected === entry.id} className="block w-full overflow-hidden rounded-lg border border-ink/15 bg-white text-left aria-pressed:border-burgundy">
                 <div className="aspect-[4/3] overflow-hidden bg-cream/50">
                   {image ? <img src={image} alt="" loading="lazy" className="h-full w-full object-cover" />
@@ -209,6 +229,7 @@ export default function MediaLibrary() {
                 <span className="block break-words p-3 text-sm">
                   <span className="block font-semibold">{entry.name}</span>
                   <span className="text-xs text-ink/65">{labels[entry.status]}{entry.folder && ' · ' + entry.folder}</span>
+                  {entry.needsReview && <span className="block text-xs text-burgundy">Metadata needs review</span>}
                 </span>
               </button>
             </li>;
@@ -218,8 +239,26 @@ export default function MediaLibrary() {
         {!displayed.length && !loading && <p className="text-sm text-ink/65">No matching images.</p>}
         {cursor && <button className={adminButton} disabled={loading} onClick={() => void refresh(cursor)}>Load more images</button>}
       </section>
-      <section aria-label="Image editor" className="min-w-0 space-y-4 rounded-xl border border-ink/10 bg-white p-4 sm:p-6">
-        <h2 className="text-2xl font-semibold">{selected ? 'Image details' : 'New image'}</h2>
+      <section aria-labelledby="image-editor-title" className="min-w-0 space-y-4 rounded-xl border border-ink/10 bg-white p-4 sm:p-6">
+        <h2 ref={editorHeading} id="image-editor-title" tabIndex={-1} className="text-2xl font-semibold">
+          {selected ? 'Image details' : 'New image'}
+        </h2>
+        {adding && <button type="button" className={adminButton} disabled={busy} onClick={() => {
+          if (!confirmDiscard()) return;
+          choose();
+          setAdding(false);
+          addButton.current?.focus();
+        }}>Close upload editor</button>}
+        {conflict && <div role="alert" className="space-y-2 text-sm text-burgundy">
+          <p>This image changed while you were editing. Your unsaved fields are still here. Refresh the library if needed, then load the latest version before making changes.</p>
+          {item && item.revision !== opened?.revision && <button type="button" className={adminButton} disabled={busy || loading} onClick={() => {
+            if (window.confirm('Load the latest image and discard your unsaved changes?')) choose(selected);
+          }}>Load latest version</button>}
+        </div>}
+        {approval && <p role="status" className="text-sm">Publication was approved. Resume it to finish updating the storefront.</p>}
+        {(opened?.needsReview || !opened && selectedMedia?.needsReview) && <p role="status" className="text-sm">
+          This record contains missing or invalid metadata. Review the available fields before publishing.
+        </p>}
         {source && <div className="w-full overflow-hidden rounded-lg bg-cream/50"
           style={{ aspectRatio: frameRatios[frame.ratio] }}>
           <img src={source} alt={value.alt} className="max-h-[440px] w-full object-cover" style={{
@@ -271,14 +310,14 @@ export default function MediaLibrary() {
         <div className="flex flex-wrap gap-2">
           {file && <button className={adminPrimary} type="button" disabled={detailsDisabled || !uploads} onClick={() => void upload()}>Upload {selected ? 'replacement' : 'draft'}</button>}
           {item && item.status !== 'deletion-requested' && <>
-            <button className={adminButton} disabled={busy || !detailChanged} onClick={() => void change('edit')}>Save details</button>
-            <button className={adminPrimary} disabled={busy || !!file || detailChanged || !uploads} onClick={() => setConfirm('publish')}>Publish image</button>
+            <button className={adminButton} disabled={detailsDisabled || (!detailChanged && !opened?.needsReview)} onClick={() => void change('edit')}>Save details</button>
+            <button className={adminPrimary} disabled={busy || conflict || !!file || detailChanged || !!opened?.needsReview || !uploads} onClick={() => setConfirm('publish')}>{approval ? 'Resume publication' : 'Publish image'}</button>
             {item.rollback && item.rollback.until > Date.now() && !item.pending &&
-              <button className={adminButton} disabled={busy} onClick={() => setConfirm('rollback')}>Restore previous image</button>}
-            <button className={adminButton} disabled={busy} onClick={() => setConfirm('delete-request')}>Request deletion</button>
+              <button className={adminButton} disabled={detailsDisabled} onClick={() => setConfirm('rollback')}>Restore previous image</button>}
+            <button className={adminButton} disabled={detailsDisabled} onClick={() => setConfirm('delete-request')}>Request deletion</button>
           </>}
           {item?.status === 'deletion-requested' &&
-            <button className={adminButton} disabled={busy} onClick={() => setConfirm('cancel-deletion')}>Cancel deletion review</button>}
+            <button className={adminButton} disabled={busy || conflict} onClick={() => setConfirm('cancel-deletion')}>Cancel deletion review</button>}
         </div>
       </section>
     </div>

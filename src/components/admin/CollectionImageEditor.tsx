@@ -63,7 +63,7 @@ export default function CollectionImageEditor() {
         onChange={(event) => setSelected(event.target.value)}>
         <option value="">No image</option>
         {selected && !options.some((item) => item.id === selected) && <option value={selected} disabled>Current image unavailable</option>}
-        {options.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        {options.map((item) => <option key={item.id} value={item.id}>{typeof item.name === 'string' && item.name.trim() ? item.name : item.id}</option>)}
       </select></label>
     </div>
     <button className={adminButton + ' mt-4'} disabled={!opened || busy || selected === (opened.data()?.imageId ?? '')} onClick={() => void save()}>Save collection image</button>

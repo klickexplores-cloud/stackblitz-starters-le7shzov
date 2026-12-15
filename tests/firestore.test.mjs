@@ -917,6 +917,18 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     await denied(getDoc(doc(guest, 'media_library', record.id)));
     await denied(setDoc(doc(admin, 'media_library', record.id), { name: 'forged' }));
     await denied(setDoc(doc(admin, 'media', 'forged-media'), { managed: true, status: 'published' }));
+    const restrictedWriter = client(writer);
+    await denied(setDoc(doc(restrictedWriter, 'administrators', writer), { role: true }));
+    await denied(getDoc(doc(guest, 'media_upload_grants', grant.grant)));
+    await denied(getDoc(doc(admin, 'media_upload_slots', '0')));
+    provider.fail = true;
+    await assert.rejects(library.publish(actor, token, record.id, record.revision), /Synthetic provider failure/);
+    const privateRecord = doc(admin, 'media_library', record.id);
+    assert.ok((await getDoc(privateRecord)).data().approval);
+    await denied(getDoc(doc(guest, 'media_library', record.id)));
+    await denied(updateDoc(doc(restrictedWriter, 'media_library', record.id), { name: 'Changed during approval' }));
+    await denied(getDoc(published));
+    provider.fail = false;
     const live = await library.publish(actor, token, record.id, record.revision);
     assert.equal((await getDoc(published)).data().managed, true);
     assert.equal((await getDoc(published)).data().width, 1);

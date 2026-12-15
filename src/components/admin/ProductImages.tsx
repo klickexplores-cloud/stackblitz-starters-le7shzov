@@ -19,7 +19,7 @@ export default function ProductImages({ ids, change }: { ids: string[]; change: 
     <h2 className="text-2xl font-semibold">Product images</h2>
     <div className="flex flex-wrap items-end gap-2">
       <label className="min-w-0 flex-1 text-sm">Published media<select value={selected} onChange={(e) => setSelected(e.target.value)} className={adminInput}>
-        <option value="">Choose a photo</option>{options.map((item) => <option key={item.id} value={item.id}>{item.name || item.id}</option>)}
+        <option value="">Choose a photo</option>{options.map((item) => <option key={item.id} value={item.id}>{typeof item.name === 'string' && item.name.trim() ? item.name : item.id}</option>)}
       </select></label>
       <button type="button" className={adminButton} disabled={!options.some(({ id }) => id === selected) || ids.length >= productLimits.imageIds}
         onClick={() => { change([...ids, selected]); setSelected(''); }}>Attach image</button>
