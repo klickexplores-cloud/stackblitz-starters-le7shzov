@@ -36,7 +36,10 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     } catch { response.writeHead(500).end(); }
   });
   await new Promise((resolve) => worker.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => worker.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    worker.close(resolve);
+    worker.closeAllConnections();
+  }));
   const checkoutOrigin = 'https://checkout-fixture.example.test';
   let actualOrigin = '';
   let checkoutTime = fixture;
@@ -63,7 +66,10 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     } catch { response.writeHead(500).end(); }
   });
   await new Promise((resolve) => checkoutServer.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => checkoutServer.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    checkoutServer.close(resolve);
+    checkoutServer.closeAllConnections();
+  }));
   Object.assign(process.env, {
     NODE_ENV: 'development',
     VITE_FIREBASE_USE_EMULATORS: 'true',
@@ -80,7 +86,11 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   const buildOptions = { outDir: join(directory, 'dist'), emptyOutDir: true };
   await build({ build: buildOptions, logLevel: 'error' });
   const vite = await preview({ build: buildOptions, preview: { host: '127.0.0.1', port: 0 } });
-  t.after(() => vite.close());
+  t.after(() => {
+    const closing = vite.close();
+    vite.httpServer.closeAllConnections?.();
+    return closing;
+  });
   const origin = 'http://127.0.0.1:' + vite.httpServer.address().port;
   workerEnv.MEDIA_ALLOWED_ORIGINS = origin;
   actualOrigin = origin;
