@@ -116,7 +116,7 @@ export async function commitHomepage(database: Firestore, opened: HomepageWorksp
         const value = snapshot.data();
         const group = references.get(snapshot.ref.path);
         if (value?.status !== 'published' || (group === 'categories' && value.visible !== true)
-          || (group === 'media' && !canUseHomepageMedia(snapshot.id, value.url))) {
+          || (group === 'media' && (value.selectable === false || !canUseHomepageMedia(snapshot.id, value.url)))) {
           throw new Error(`Review ${snapshot.ref.path}. Choose a published reference with valid content. Images need HTTPS or approved starter artwork.`);
         }
         if (group === 'products') products.set(snapshot.id, { ...value, id: snapshot.id } as Product);

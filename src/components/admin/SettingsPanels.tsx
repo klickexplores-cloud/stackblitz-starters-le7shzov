@@ -95,7 +95,7 @@ export default function SettingsPanels({ tab, value, onChange, media, categories
   };
   const panel = 'space-y-5 rounded-xl border border-ink/10 bg-white p-4 sm:p-6';
   if (tab === 'Brand identity') {
-    const images = Object.values(media).filter(({ url }) => brandingImage(url)).sort((a, b) =>
+    const images = Object.values(media).filter(({ url, selectable }) => selectable !== false && brandingImage(url)).sort((a, b) =>
       (typeof a.name === 'string' ? a.name : a.id).localeCompare(typeof b.name === 'string' ? b.name : b.id));
     const errors = paletteErrors(value.theme);
     return <div className={panel}>

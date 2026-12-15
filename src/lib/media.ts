@@ -15,11 +15,50 @@ export function httpsMediaUrl(value: unknown): URL | undefined {
 
 const starterImages = new Set(Object.values(demoState.media).map((item) => item.url).filter((url) => url.startsWith('data:')));
 
+const managedPath = /^\/[a-z0-9_-]+\/image\/upload\/v[0-9]+\/[a-z0-9_-]+\/published\/[a-f0-9-]+[.](jpg|png|webp)$/;
+const managedUrl = (source: unknown) => {
+  const url = httpsMediaUrl(source);
+  return url?.host === 'res.cloudinary.com' && !url.search && !url.hash && managedPath.test(url.pathname) ? url : undefined;
+};
+
+export function mediaSelectable(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const media = value as Media;
+  return media.selectable !== false && Boolean(mediaSrc(media));
+}
+
+const responsiveWidths = [160, 320, 480, 640, 800, 960, 1200, 1440, 1800] as const;
+const aspectRatios = { square: '1:1', portrait: '4:5', landscape: '3:2' };
+
+export function managedImageSet(media: Media | undefined, width: number, viewport: 'desktop' | 'mobile', crop: boolean) {
+  if (!media?.managed || !Number.isFinite(media.width) || !Number.isFinite(media.height)) return;
+  const url = managedUrl(media.url);
+  if (!url) return;
+  const source = url.href;
+  const frame = crop ? media.crop?.[viewport] : undefined;
+  const ratio = frame?.ratio && Object.hasOwn(aspectRatios, frame.ratio)
+    ? aspectRatios[frame.ratio as keyof typeof aspectRatios] : undefined;
+  const maxWidth = responsiveWidths.find((value) => value >= width * 2) ?? responsiveWidths.at(-1)!;
+  const ceiling = Math.max(1, Math.min(media.width!, maxWidth));
+  const widths = [...responsiveWidths.filter((value) => value < ceiling), ceiling];
+  const set = widths.map((value) => {
+    const options = ['f_auto', 'q_auto', 'w_' + value, 'c_limit'];
+    if (ratio && frame && [frame.x, frame.y].every((point) => Number.isInteger(point) && point >= 0 && point <= 100)) {
+      options[3] = 'c_fill';
+      options.push('ar_' + ratio, 'g_xy_center',
+        'x_' + Math.round(media.width! * frame.x / 100), 'y_' + Math.round(media.height! * frame.y / 100));
+    }
+    return source.replace('/image/upload/', '/image/upload/' + options.join(',') + '/') + ' ' + value + 'w';
+  });
+  return set.join(', ');
+}
+
 /** Resolves CMS images while preserving the bundled demo and starter artwork. */
 export function mediaSrc(media: Media | undefined, width?: number): string | undefined {
   if (!media) return;
   const source = media.url;
   if (typeof source !== 'string') return;
+  if (media.managed && !managedUrl(source)) return;
   if (starterImages.has(source)) return source;
 
   const remote = httpsMediaUrl(source);

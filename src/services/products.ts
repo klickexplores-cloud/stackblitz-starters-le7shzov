@@ -3,7 +3,7 @@ import {
   serverTimestamp, startAfter, where, type DocumentData, type DocumentSnapshot, type Firestore, type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import type { Media } from '../types';
-import { mediaSrc } from '../lib/media';
+import { mediaSelectable } from '../lib/media';
 import { emptyProduct, productFields, productSlugClaim, validateProduct, type ProductFields } from '../lib/productContent';
 
 export type ProductAction = 'save' | 'publish' | 'unpublish' | 'archive' | 'restore';
@@ -181,7 +181,7 @@ export async function commitProduct(database: Firestore, opened: ProductWorkspac
       ]);
       if (claim.exists() && claim.data().productId !== opened.id) throw new Error('That URL is assigned to another product.');
       if (category.data()?.status !== 'published' || category.data()?.rule) throw new Error('Choose a published product category. Smart collections use the merchandising settings.');
-      if (images.some((image) => image.data()?.status !== 'published' || !mediaSrc(image.data() as Media | undefined))) {
+      if (images.some((image) => image.data()?.status !== 'published' || !mediaSelectable(image.data()))) {
         throw new Error('Choose valid published images from the existing media library.');
       }
       const before = stockSnapshot(previous);

@@ -11,6 +11,11 @@ export interface Media {
   folder?: string;
   width?: number;
   height?: number;
+  managed?: boolean;
+  selectable?: boolean;
+  bytes?: number;
+  format?: string;
+  crop?: Record<'desktop' | 'mobile', { ratio: 'original' | 'square' | 'portrait' | 'landscape'; x: number; y: number }>;
   version: number; // bumped on replace → cache-busts every consumer
 }
 

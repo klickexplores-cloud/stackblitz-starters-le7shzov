@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useContent } from '../../context/ContentContext';
-import { FALLBACK_IMG } from '../../lib/media';
+import { FALLBACK_IMG, managedImageSet } from '../../lib/media';
 import { canUseHomepageMedia } from '../../lib/homepageMedia';
 
 interface Props {
@@ -25,17 +25,36 @@ export default function Img({ mediaId, width = 900, className = '', eager, sizes
   const source = allowed ? img(mediaId, width) : undefined;
   const src = source && source !== failedSource ? source : FALLBACK_IMG;
   const altText = alt(mediaId);
-  return (
+  const record = mediaId ? media[mediaId] : undefined;
+  const useCrop = className.includes('object-cover') && !/object-(center|top|bottom|left|right)/.test(className);
+  const desktop = src !== FALLBACK_IMG ? managedImageSet(record, width, 'desktop', useCrop) : undefined;
+  const mobile = desktop ? managedImageSet(record, width, 'mobile', useCrop) : undefined;
+  const responsiveSizes = sizes ?? Math.round(width / 2) + 'px';
+  const focal = (viewport: 'mobile' | 'desktop') => {
+    const crop = record?.crop?.[viewport];
+    return crop && [crop.x, crop.y].every((point) => Number.isInteger(point) && point >= 0 && point <= 100)
+      ? crop.x + '% ' + crop.y + '%' : '50% 50%';
+  };
+  const focalStyle = useCrop && desktop && record?.crop ? {
+    '--asset-focus-mobile': focal('mobile'),
+    '--asset-focus-desktop': focal('desktop'),
+  } as React.CSSProperties : undefined;
+  const image = (
     <img
       src={src}
       alt={typeof altText === 'string' ? altText : ''}
       loading={eager ? 'eager' : 'lazy'}
       decoding="async"
-      sizes={sizes}
+      sizes={desktop ? responsiveSizes : sizes}
+      srcSet={desktop}
       onError={() => { if (source === src) setFailedSource(source); }}
-      style={style}
+      style={focalStyle ? { ...focalStyle, ...style } : style}
       draggable={false}
-      className={className}
+      className={focalStyle ? className + ' object-[var(--asset-focus-mobile)] md:object-[var(--asset-focus-desktop)]' : className}
     />
   );
+  return mobile && mobile !== desktop ? <picture className="contents">
+    <source media="(max-width: 767px)" srcSet={mobile} sizes={responsiveSizes} />
+    {image}
+  </picture> : image;
 }

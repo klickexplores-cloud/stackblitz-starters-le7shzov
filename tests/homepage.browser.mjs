@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { createServer as createHttpServer } from 'node:http';
+import { Readable } from 'node:stream';
+import { createMediaHandler } from '../media-worker/worker.mjs';
+import { FakeCloudinary, png as mediaFixture, stagingStore } from './media-fake.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,6 +15,26 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   const project = 'demo-klick-homepage-browser-' + fixture;
   const root='http://127.0.0.1:8181';
   const endpoint=root+'/v1/projects/'+project+'/databases/(default)/documents/';
+  const workerEnv = {
+    FIREBASE_PROJECT_ID: project, FIREBASE_API_KEY: 'demo-key',
+    FIREBASE_MEDIA_WRITER_EMAIL: 'media-browser-' + fixture + '@example.test',
+    FIREBASE_MEDIA_WRITER_PASSWORD: 'isolated-media-fixture-password',
+  };
+  const provider = new FakeCloudinary();
+  const handler = createMediaHandler({ database: stagingStore(workerEnv), provider, privateVerified: () => true });
+  const worker = createHttpServer(async (request, response) => {
+    try {
+      const incoming = new Request('http://127.0.0.1' + request.url, {
+        method: request.method, headers: request.headers,
+        ...(request.method === 'PUT' || request.method === 'POST' ? { body: Readable.toWeb(request), duplex: 'half' } : {}),
+      });
+      const result = await handler(incoming, workerEnv);
+      response.writeHead(result.status, Object.fromEntries(result.headers));
+      response.end(Buffer.from(await result.arrayBuffer()));
+    } catch { response.writeHead(500).end(); }
+  });
+  await new Promise((resolve) => worker.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => worker.close(resolve)));
   Object.assign(process.env, {
     NODE_ENV: 'development',
     VITE_FIREBASE_USE_EMULATORS: 'true',
@@ -20,6 +44,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     VITE_FIREBASE_APP_ID: 'demo-app',
     VITE_NEWSLETTER_URL: '',
     VITE_TURNSTILE_SITE_KEY: '',
+    VITE_MEDIA_WORKER_URL: 'http://127.0.0.1:' + worker.address().port,
   });
   const directory = await fs.mkdtemp(join(tmpdir(), 'klick-homepage-browser-'));
   const buildOptions = { outDir: join(directory, 'dist'), emptyOutDir: true };
@@ -27,6 +52,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   const vite = await preview({ build: buildOptions, preview: { host: '127.0.0.1', port: 0 } });
   t.after(() => vite.close());
   const origin = 'http://127.0.0.1:' + vite.httpServer.address().port;
+  workerEnv.MEDIA_ALLOWED_ORIGINS = origin;
   const rules=await fs.readFile('firestore.rules','utf8');
   assert.ok((await fetch(root+'/emulator/v1/projects/'+project+':securityRules',{method:'PUT',body:JSON.stringify({rules:{files:[{content:rules}]}})})).ok);
   t.after(() => fetch(root+'/emulator/v1/projects/'+project+'/databases/(default)/documents',{method:'DELETE'}));
@@ -47,6 +73,13 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     return localId;
   }
   await addEditor(email);
+  const mediaWriter = await fetch('http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo-key', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      email: workerEnv.FIREBASE_MEDIA_WRITER_EMAIL, password: workerEnv.FIREBASE_MEDIA_WRITER_PASSWORD, returnSecureToken: true,
+    }),
+  });
+  assert.ok(mediaWriter.ok);
+  await put('media_operators/' + (await mediaWriter.json()).localId, { enabled: { booleanValue: true } });
   async function connect(activePort){
     const [port]=(await fs.readFile(activePort,'utf8')).split('\n');
     let tab;
@@ -425,6 +458,125 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await press(editor, 'Discard changes');
     await press(editor, 'Discard draft');
     await editor.text('Draft reset to the last published settings.');
+  });
+
+  await t.test('media dashboard uploads, previews, publishes and fences selections on both viewports', async () => {
+    const fixtureFile = join(directory, 'synthetic.png');
+    await fs.writeFile(fixtureFile, mediaFixture);
+    for (const browser of [editor, guest]) {
+      browser.on('Fetch.requestPaused', ({ requestId }) => void browser.cmd('Fetch.fulfillRequest', {
+        requestId, responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'image/png' }], body: mediaFixture.toString('base64'),
+      }));
+      await browser.cmd('Fetch.enable', { patterns: [{ urlPattern: 'https://res.cloudinary.com/klick-review/*' }] });
+    }
+    await guest.nav('/admin/media');
+    await guest.wait("location.pathname === '/admin/login'", 'media route requires sign-in');
+    await editor.nav('/admin/media');
+    await editor.text('Media Library');
+    await editor.wait("!Array.from(document.querySelectorAll('button')).find(button=>button.textContent.includes('Add image'))?.disabled", 'fake media Worker ready');
+    for (const width of [390, 1440]) {
+      await editor.metrics(width);
+      await editor.evaluate("Array.from(document.querySelectorAll('button')).find(e=>e.textContent.trim()==='Add image').focus()");
+      const space = async () => {
+        await editor.cmd('Input.dispatchKeyEvent', {type:'keyDown', key:' ', code:'Space', windowsVirtualKeyCode:32, text:' '});
+        await editor.cmd('Input.dispatchKeyEvent', {type:'keyUp', key:' ', code:'Space', windowsVirtualKeyCode:32});
+      };
+      await space();
+      await editor.wait("document.activeElement?.id === 'image-editor-title'", 'focus moves to the editor heading');
+      const nodes = (await editor.cmd('Accessibility.getFullAXTree')).nodes;
+      assert.ok(nodes.some((node) => node.role?.value === 'region' && node.name?.value === 'New image'));
+      await editor.cmd('Input.dispatchKeyEvent', {type:'keyDown', key:'Tab', code:'Tab', windowsVirtualKeyCode:9});
+      await editor.cmd('Input.dispatchKeyEvent', {type:'keyUp', key:'Tab', code:'Tab', windowsVirtualKeyCode:9});
+      await editor.wait("document.activeElement?.textContent.trim() === 'Close upload editor'", 'close action follows heading');
+      await space();
+      await editor.wait("document.activeElement?.textContent.trim() === 'Add image'", 'focus returns to Add image');
+    }
+    await editor.metrics(390);
+    await editor.field('Image name', 'Browser managed photograph');
+    await editor.field('Alt text', 'Synthetic fixture preview');
+    await editor.field('Folder name', 'Studio');
+    const rootNode = (await editor.cmd('DOM.getDocument')).root.nodeId;
+    const fieldNode = (await editor.cmd('DOM.querySelector', { nodeId: rootNode, selector: 'input[type=file]' })).nodeId;
+    await editor.cmd('DOM.setFileInputFiles', { nodeId: fieldNode, files: [fixtureFile] });
+    await press(editor, 'Upload draft');
+    await editor.text('Verified image saved as a private draft.');
+    await editor.wait("!!document.querySelector('[aria-labelledby=\"image-editor-title\"] img[src^=\"blob:\"]')", 'authenticated private thumbnail');
+    await press(editor, 'Mobile crop');
+    await editor.field('Aspect ratio', 'portrait');
+    await press(editor, 'Save details');
+    await editor.text('Media details saved.');
+    await press(editor, 'Publish image');
+    await clickSelector(editor, 'dialog button:last-child');
+    await editor.text('Image published.');
+    const query = await fetch(endpoint.slice(0, -1) + ':runQuery', {
+      method: 'POST', body: JSON.stringify({ structuredQuery: {
+        from: [{ collectionId: 'media' }], where: { fieldFilter: {
+          field: { fieldPath: 'status' }, op: 'EQUAL', value: { stringValue: 'published' },
+        } },
+      } }),
+    });
+    assert.ok(query.ok, await query.clone().text());
+    const published = (await query.json()).find(({ document }) => document?.fields?.name?.stringValue === 'Browser managed photograph')?.document;
+    assert.ok(published);
+    assert.equal(published.fields.crop.mapValue.fields.mobile.mapValue.fields.ratio.stringValue, 'portrait');
+    assert.equal(published.fields.pending, undefined);
+    assert.ok(await editor.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'media admin fits 390px');
+    await editor.metrics(1440);
+    assert.ok(await editor.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'media admin fits 1440px');
+    await press(editor, 'Request deletion');
+    await clickSelector(editor, 'dialog button:last-child');
+    await editor.text('Deletion review queued. The file is intact.');
+    const retained = await fetch(endpoint + 'media/' + published.name.split('/').at(-1)).then((response) => response.json());
+    assert.equal(retained.fields.selectable.booleanValue, false);
+    assert.equal(retained.fields.status.stringValue, 'published');
+    assert.equal(provider.assets.size, 2);
+    await press(editor, 'Cancel deletion review');
+    await editor.click('Cancel request');
+    await editor.text('Deletion review cancelled.');
+  });
+
+  await t.test('media editor keeps the original revision across refreshes and isolates malformed records', async () => {
+    const second = 'media-other-'+fixture+'@example.test';
+    await addEditor(second);
+    await guest.nav('/admin/media');
+    await guest.wait("location.pathname === '/admin/login' && !!document.querySelector('main form')", 'second admin login');
+    await guest.evaluate(`(() => {const f=document.querySelector('main form'); f.elements.email.value=${JSON.stringify(second)}; f.elements.password.value=${JSON.stringify(password)}; f.requestSubmit();})()`);
+    await guest.wait("location.pathname === '/admin'", 'second admin dashboard');
+    await guest.nav('/admin/media');
+    const photo = 'Browser managed photograph';
+    const card = `Array.from(document.querySelectorAll('[aria-label="Image gallery"] button')).find(e=>e.textContent.includes(${JSON.stringify(photo)}))`;
+    const select = async (browser) => {
+      await browser.wait(`location.pathname === '/admin/media' && (${card})?.textContent.includes('Published')`, 'image gallery card ready');
+      await browser.evaluate(`(${card}).click()`);
+    };
+    await select(editor);
+    await select(guest);
+    await editor.field('Alt text', 'First admin unsaved text');
+    await guest.field('Alt text', 'Second admin saved text');
+    await press(guest, 'Save details');
+    await guest.text('Media details saved.');
+    await press(editor, 'Save details');
+    await editor.text('This image changed while you were editing.');
+    await press(editor, 'Refresh library');
+    await editor.wait("!!Array.from(document.querySelectorAll('button')).find(e=>e.textContent === 'Load latest version' && !e.disabled)", 'new revision loaded without editing it');
+    assert.ok(await editor.evaluate("Array.from(document.querySelectorAll('input')).some(e=>e.value==='First admin unsaved text')"));
+    assert.ok(await editor.evaluate("Array.from(document.querySelectorAll('button')).find(e=>e.textContent === 'Save details').disabled"));
+    await editor.cmd('Page.enable');
+    editor.on('Page.javascriptDialogOpening', () => void editor.cmd('Page.handleJavaScriptDialog', {accept:true}));
+    await press(editor, 'Load latest version');
+    await editor.wait("Array.from(document.querySelectorAll('input')).some(e=>e.value==='Second admin saved text')", 'explicit reload adopts the saved version');
+    for (const [id, fields] of [
+      ['imported-object', asFields({ status:'published', name:{title:'Imported photo'}, url:'https://example.test/synthetic.png' })],
+      ['imported-array', asFields({ status:'published', name:['Imported photo'], url:['invalid'], alt:{text:'invalid'} })],
+      ['imported-null', { ...asFields({ status:'published', url:'javascript:disallowed' }), name:{nullValue:null}, crop:{nullValue:null} }],
+      ['imported-missing', asFields({ status:'published', folder:'Archive' })],
+    ]) {
+      await put('media/' + id, fields);
+      await editor.text(id);
+    }
+    assert.ok(await editor.evaluate("Array.from(document.querySelectorAll('button')).some(button=>button.textContent.includes('imported-object') && button.textContent.includes('Metadata needs review'))"));
+    assert.ok(await editor.evaluate("document.querySelector('main')?.innerText.includes('Media Library')"));
   });
 
 });

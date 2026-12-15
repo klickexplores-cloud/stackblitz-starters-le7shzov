@@ -63,7 +63,7 @@ export async function commitSettings(database: Firestore, opened: SettingsWorksp
     ]);
     if (!snapshotEqual(published, opened.published) || !snapshotEqual(draft, opened.draft)) throw new SettingsConflict();
     for (const asset of media) {
-      if (asset.data()?.status !== 'published' || !brandingImage(asset.data()?.url)) {
+      if (asset.data()?.status !== 'published' || asset.data()?.selectable === false || !brandingImage(asset.data()?.url)) {
         throw new Error('Brand images must reference published HTTPS images. Review the image selections before publishing.');
       }
     }

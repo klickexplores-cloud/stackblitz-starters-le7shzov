@@ -86,8 +86,8 @@ firebase emulators:exec --project demo-klick-phase1-rules --only firestore "npm 
 The rules suite clears and seeds only the fixed `demo-klick-phase1-rules` namespace on loopback port 8181. For a separate browser test, run `firebase emulators:start --project demo-klick-phase1 --only firestore,auth`. Supply a development-only configuration with `VITE_FIREBASE_USE_EMULATORS=true`, `VITE_FIREBASE_PROJECT_ID=demo-klick-phase1`, `VITE_FIREBASE_AUTH_DOMAIN=demo-klick-phase1.firebaseapp.com` and arbitrary nonempty local values for `VITE_FIREBASE_API_KEY` and `VITE_FIREBASE_APP_ID`. Use ports 8181 for Firestore and 9199 for Auth. Create an Auth test user and its Boolean role document with a privileged emulator setup script or temporarily enable the Emulator UI in your local config. The emulator flag is rejected in production builds and for project IDs outside the `demo-` namespace.
 
 ### 2. Cloudinary
-1. Create a free account; note the **Cloud name** → `VITE_CLOUDINARY_CLOUD_NAME`.
-2. Settings → Upload → **Add upload preset** → Signing mode **Unsigned**, restrict allowed formats to jpg/png/webp/avif and set a max file size → `VITE_CLOUDINARY_UPLOAD_PRESET`.
+
+The Media Library uses a dedicated signing Worker and authenticated draft assets. Follow the [Cloudinary media staging guide](MEDIA.md) before enabling uploads. Cloudinary credentials belong only in Worker secrets. Existing media URLs continue to work during the staging review.
 
 ### 3. Paystack
 1. Create a Paystack account (Ghana). Use **test keys** first.

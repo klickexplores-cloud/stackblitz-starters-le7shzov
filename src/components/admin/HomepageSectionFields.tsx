@@ -40,7 +40,7 @@ function Setting({ label, value, options, change }: {
 
 function ImageFields({ config, change, aspect }: { config: Config; change: Change; aspect?: boolean }) {
   const { media } = useContent();
-  const options = Object.values(media).filter(({ id, url }) => canUseHomepageMedia(id, url));
+  const options = Object.values(media).filter(({ id, url, selectable }) => selectable !== false && canUseHomepageMedia(id, url));
   return <div className="space-y-3">
     <div className="flex items-end gap-3">
       {config.mediaId && <Img mediaId={config.mediaId} width={160} className="h-16 w-16 shrink-0 rounded object-cover" />}
