@@ -684,3 +684,107 @@ test('a scheduled transaction investigation remains discoverable without permane
   assert.equal(rows(store,'checkout_events')[0].data.processedAt,undefined);
   assert.equal(rows(store,'checkout_orders')[0].data.payment,'pending');
 });
+
+test('review notification outages pause admission through backoff without consuming the investigation', async () => {
+  const {store,worker,advance,provider,orders,create,time} = setup();
+  const {reference} = await create();
+  provider.result(reference,{status:'failed'});
+  await orders.acceptEvent(notification(reference));
+  const tick = async ms => { advance(ms); await worker.scheduled(null,config); };
+  await tick(0);
+  const current = () => rows(store,'checkout_orders')[0].data;
+  const health = () => rows(store,'checkout_health')[0].data;
+  const event = () => rows(store,'checkout_events')[0].data;
+  const original = current();
+  assert.equal(original.exception,'success-event-conflicts-with-verification');
+  provider.failVerification = true;
+  for (const delay of [120000,240000,480000]) {
+    await tick(delay);
+    assert.equal(health().healthy,false);
+    assert.equal(health().verificationFailures,1);
+    assert.equal(health().deferred,1);
+    assert.equal(health().verifiedPayments,0);
+    assert.equal(current().lastAttempt,time());
+    assert.equal(current().payment,'review');
+    assert.equal(current().exceptionAt,original.exceptionAt);
+    assert.equal(current().exception,original.exception);
+    assert.equal(event().processedAt,undefined);
+    assert.equal((await startCheckout(worker,orders)).status,503);
+  }
+  await tick(60000);
+  assert.equal(health().healthy,false);
+  assert.equal(provider.initializeCalls,1);
+  provider.failVerification = false;
+  provider.result(reference,{status:'pending'});
+  await tick(event().nextAt-time());
+  assert.equal(health().healthy,true);
+  assert.equal(current().exception,original.exception);
+  assert.equal(event().processedAt,undefined);
+  provider.result(reference,{status:'success'});
+  await tick(event().nextAt-time());
+  assert.equal(event().outcome,'verified_late');
+  assert.equal(current().hold,'released');
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
+});
+
+test('a recovered routine poll clears only the temporary retry marker and preserves stock and audit',async()=>{
+  const {store,worker,advance,provider,create,orders,time} = setup();
+  const {reference} = await create();
+  const order = () => rows(store,'checkout_orders')[0].data;
+  const history = rows(store,'checkout_audit');
+  provider.failVerification = true;
+  advance(60000);
+  await worker.scheduled(null,config);
+  assert.equal(order().exception,'verification-retry');
+  provider.failVerification = false;
+  advance(order().nextAt-time());
+  await worker.scheduled(null,config);
+  assert.equal(order().exception,'');
+  assert.equal(order().exceptionAt,Number.MAX_SAFE_INTEGER);
+  assert.equal(order().faultAt,Number.MAX_SAFE_INTEGER);
+  assert.equal(order().payment,'pending');
+  assert.equal(order().hold,'held');
+  assert.deepEqual(rows(store,'checkout_audit'),history);
+  await orders.acceptEvent(notification(reference));
+  await worker.scheduled(null,config);
+  assert.equal(order().exception,'notification-pending');
+  provider.failVerification = true;
+  advance(60000);
+  await worker.scheduled(null,config);
+  assert.equal(order().exception,'notification-pending');
+  provider.failVerification = false;
+  advance(order().expiresAt-time());
+  await worker.scheduled(null,config);
+  assert.equal(order().hold,'released');
+  assert.equal(order().exception,'notification-pending');
+  assert.equal(rows(store,'checkout_events')[0].data.processedAt,undefined);
+});
+
+test('success notifications after failure or cancellation block admission during outages and never resell stock',async()=>{
+  for (const cancel of [false,true]) {
+    const {store,worker,advance,provider,orders,create} = setup();
+    const key = guestKey();
+    const {reference} = await create(key);
+    if (cancel) await orders.guest(key,'cancel');
+    provider.result(reference,{status:'failed'});
+    advance(60000);
+    await worker.scheduled(null,config);
+    const current = () => rows(store,'checkout_orders')[0].data;
+    assert.equal(current().payment,cancel ? 'cancelled' : 'failed');
+    await orders.acceptEvent(notification(reference));
+    provider.failVerification = true;
+    await worker.scheduled(null,config);
+    assert.equal(rows(store,'checkout_health')[0].data.verificationFailures,1);
+    assert.equal((await startCheckout(worker,orders)).status,503);
+    assert.equal(current().nextAt,Number.MAX_SAFE_INTEGER);
+    provider.failVerification = false;
+    provider.result(reference,{status:'success'});
+    advance(120000);
+    await worker.scheduled(null,config);
+    assert.equal(current().payment,'review');
+    assert.equal(current().hold,'released');
+    assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
+    assert.equal(rows(store,'checkout_events')[0].data.outcome,'verified_late');
+    assert.equal(rows(store,'checkout_health')[0].data.healthy,true);
+  }
+});

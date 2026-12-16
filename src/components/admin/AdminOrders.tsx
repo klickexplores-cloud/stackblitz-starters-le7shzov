@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { orderQuery, queues, pageSize, type Queue } from '../../services/orderQueues';
-import { getCountFromServer, startAfter, type QueryDocumentSnapshot, collection, doc, getDocs, limit, onSnapshot, orderBy, query, runTransaction, serverTimestamp, where } from 'firebase/firestore';
+import { auditQuery, mergeAudit, type AuditCursor, orderQuery, queues, pageSize, type Queue } from '../../services/orderQueues';
+import { Timestamp, getCountFromServer, type QueryDocumentSnapshot, collection, doc, getDocs, limit, onSnapshot, query, runTransaction, serverTimestamp, where } from 'firebase/firestore';
 import { auth } from '../../lib/firebase';
 import { money } from '../../lib/format';
 import { adminButton, adminInput, adminPrimary, useAdmin } from './AdminShell';
@@ -32,8 +32,8 @@ export default function AdminOrders() {
   const [counts,setCounts] = useState('');
   const [listError,setListError] = useState(false);
   const [note,setNote] = useState('');
-  const [historyPages,setHistoryPages] = useState<QueryDocumentSnapshot[]>([]);
-  const [historyDocs,setHistoryDocs] = useState<QueryDocumentSnapshot[]>([]);
+  const [historyPages,setHistoryPages] = useState<AuditCursor[]>([]);
+  const [nextHistory,setNextHistory] = useState<AuditCursor>();
   const [zones, setZones] = useState<Entry[]>([]);
   const [selected, setSelected] = useState('');
   const [history, setHistory] = useState<Entry[]>([]);
@@ -88,10 +88,22 @@ export default function AdminOrders() {
   useEffect(() => {
     if (!selected) return;
     const cursor = historyPages.at(-1);
-    return onSnapshot(query(collection(database,'checkout_audit'),where('order','==',selected),
-      orderBy('at','desc'), ...(cursor ? [startAfter(cursor)] : []), limit(26)),
-      list => { setHistoryDocs(list.docs); setHistory(list.docs.slice(0,25).map(wrapped)); },
-      () => { setHistory([]); setError('Order history is unavailable.'); });
+    setNextHistory(undefined);
+    setHistory([]);
+    const results: Partial<Record<keyof AuditCursor, QueryDocumentSnapshot[]>> = {};
+    let failed = false;
+    const unsubscribe = (['current','legacy'] as const).map(kind =>
+      onSnapshot(auditQuery(database,selected,kind,cursor), list => {
+        results[kind] = list.docs;
+        if (failed || !results.current || !results.legacy) return;
+        const page = mergeAudit(results.current, results.legacy, cursor);
+        setHistory(page.entries.map(wrapped));
+        setNextHistory(page.next);
+      }, () => {
+        failed = true;
+        setHistory([]); setNextHistory(undefined); setError('Order history is unavailable.');
+      }));
+    return () => unsubscribe.forEach(stop => stop());
   },[database,selected,historyPages]);
 
   useEffect(() => {
@@ -265,10 +277,10 @@ export default function AdminOrders() {
         </div>}
       <h3 className="font-semibold">Order history</h3>
       <ul className="space-y-1 text-sm">{history.map((event) => <li key={event.id}>{title(event.data.action)} · {
-        date(typeof record(event.data.at).seconds === 'number' ? number(record(event.data.at).seconds) * 1000 : event.data.at)
+        date(event.data.at instanceof Timestamp ? event.data.at.toMillis() : event.data.at)
       } · {text(event.data.actor) || 'Checkout service'} {text(event.data.note)}</li>)}</ul>
       {!!historyPages.length && <button className={adminButton} onClick={() => setHistoryPages(historyPages.slice(0,-1))}>Newer events</button>}
-      {historyDocs.length > 25 && <button className={adminButton} onClick={() => setHistoryPages([...historyPages,historyDocs[24]])}>Older events</button>}
+      {nextHistory && <button className={adminButton} onClick={() => setHistoryPages([...historyPages,nextHistory])}>Older events</button>}
     </section>}
     <section className="space-y-4 rounded-xl bg-white p-4 sm:p-6">
       <h2 className="text-2xl">Ghana delivery zones</h2>

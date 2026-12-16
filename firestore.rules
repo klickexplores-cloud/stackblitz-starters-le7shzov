@@ -757,6 +757,16 @@ service cloud.firestore {
         && claim.orderId == id && claim.reference == value.reference && claim.paidAt == value.paidAt;
     }
 
+    // Only operational telemetry can change on an unresolved review retry.
+    function reviewAttempt(before, after) {
+      return after.diff(before).affectedKeys().hasOnly(['lastAttempt','failures','faultAt'])
+        && after.lastAttempt is int && after.lastAttempt >= before.lastAttempt
+        && after.failures is int && after.faultAt is int
+        && ((after.failures == 0 && after.faultAt == 9007199254740991)
+          || (after.failures == before.failures + 1
+            && after.faultAt in [before.faultAt,after.lastAttempt,9007199254740991]));
+    }
+
     match /checkout_orders/{id} {
       allow read: if isCheckoutWriter() || isAdministrator();
       allow create: if isCheckoutWriter() && validOrderCreate(id, request.resource.data);
@@ -777,7 +787,8 @@ service cloud.firestore {
         && request.resource.data.hold in ['held', 'sold', 'released']
         && (resource.data.hold == 'held' || request.resource.data.hold == resource.data.hold)
         && resource.data.payment != 'paid'
-        && (resource.data.payment != 'review' || (resource.data.exception != 'late-or-cancelled-payment' && verifiedReview(id)))
+        && (resource.data.payment != 'review' || (resource.data.exception != 'late-or-cancelled-payment'
+          && (reviewAttempt(resource.data,request.resource.data) || verifiedReview(id))))
         && (request.resource.data.get('exception','') != 'late-or-cancelled-payment' || verifiedReview(id))
         && (request.resource.data.payment != 'paid'
           || (resource.data.hold == 'held' && request.resource.data.hold == 'sold'
@@ -882,7 +893,7 @@ service cloud.firestore {
     match /checkout_audit/{id} {
       allow read: if isAdministrator();
       allow create: if request.resource.data.keys().hasOnly(['order','action','at','actor','note']) && (
-        (isCheckoutWriter() && request.resource.data.actor == '' && request.resource.data.at is int
+        (isCheckoutWriter() && request.resource.data.actor == '' && request.resource.data.at == request.time
           && !('note' in request.resource.data) && validWorkerAudit(request.resource.data))
         || (isAdministrator()
           && ((request.resource.data.action in ['resolve-exception','close-refund-review'])

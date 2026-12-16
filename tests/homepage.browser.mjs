@@ -703,6 +703,19 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await editor.text('old-review');
     await editor.evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('old-review')).click()");
     await editor.text('Earlier investigation');
+    for (let i=0;i<27;i++) {
+      const at = Date.UTC(2026,0,1)+i*1000;
+      await put('checkout_audit/mixed-'+i,{
+        ...asFields({order:'old-review',action:'History marker '+String(i).padStart(2,'0')}),
+        at:i%2 ? {timestampValue:new Date(at).toISOString()} : {integerValue:String(at)},
+      });
+    }
+    await editor.text('History marker 26');
+    await editor.wait(`document.querySelector('[aria-label="Order details"] ul:last-of-type li')?.innerText.startsWith('History marker 26')`, 'latest numeric event first');
+    await press(editor,'Older events');
+    await editor.text('History marker 00');
+    await press(editor,'Newer events');
+    await editor.text('History marker 26');
     await editor.text('First detected');
     await editor.text('Resolve investigation');
     for(const width of [390,1440]) {

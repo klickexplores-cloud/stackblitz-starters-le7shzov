@@ -8,8 +8,8 @@ const pendingRetry = 60_000;
 const lateWindow = 7 * 86_400_000;
 const orderPath = (id) => 'checkout_orders/' + id;
 const refPath = (reference) => 'checkout_refs/' + reference;
-const audit = (order, action, at, actor = '') => ({
-  path: 'checkout_audit/' + crypto.randomUUID(), data: { order, action, at, actor },
+const audit = (order, action) => ({
+  path: 'checkout_audit/' + crypto.randomUUID(), data: { order, action, actor: '' }, serverTime: 'at',
 });
 const create = (path, data) => ({ path, data });
 const write = (previous, data) => ({ path: previous.path, previous, data });
@@ -127,7 +127,7 @@ export class Orders {
         ...[ratePath, global].map((key, index) => ({
           path: key, previous: rates[index], data: { count: (rates[index]?.data.count ?? 0) + 1, createdAt: now },
         })),
-        audit(id, 'reserved', now),
+        audit(id, 'reserved'),
       ]);
     } catch (error) {
       if (error.status === 409) {
@@ -152,7 +152,7 @@ export class Orders {
           faultAt:outage ? this.now() : paused });
         const lease = health && await this.store.get(health.path);
         const finish = lease?.data.run === run ? [write(lease, { ...health.data, healthy: !outage })] : [];
-        await this.store.commit([write(current, next), ...finish, audit(id, 'initialization-' + next.initialization, this.now())]);
+        await this.store.commit([write(current, next), ...finish, audit(id, 'initialization-' + next.initialization)]);
         return guestOrder(next, this.now());
       } catch (error) {
         if (attempt === 2) throw new CheckoutError(503, 'Payment setup needs confirmation. Check this order before paying again.');
@@ -175,7 +175,7 @@ export class Orders {
     const row = await this.store.get(orderPath(id));
     checkAccess(row?.data, this.now());
     if (mode === 'cancel' && row.data.hold === 'held' && !row.data.cancelRequested) {
-      await this.store.commit([write(row, { ...row.data, cancelRequested: true, authorization: null }), audit(id, 'cancel-requested', this.now())]);
+      await this.store.commit([write(row, { ...row.data, cancelRequested: true, authorization: null }), audit(id, 'cancel-requested')]);
     }
     if (mode !== 'status' && row.data.nextAt <= this.now()) {
       // Close admission BEFORE external I/O, including when recording the
@@ -207,17 +207,27 @@ export class Orders {
     const now = this.now();
     const matches = result?.domain === 'test' && result.reference === order.reference
       && result.amount === order.quote.total && result.currency === 'GHS';
+    const isolated = ['unknown-reference', 'ambiguous'].includes(scope);
+    // A notification can outlive a financial decision. Record provider health
+    // independently, without reopening a released hold or consuming the event.
+    const recordAttempt = async (failed) => {
+      await this.store.commit([write(row, { ...order, lastAttempt: now,
+        failures: failed ? order.failures + 1 : 0,
+        faultAt: failed && !isolated ? Math.min(order.faultAt, now) : paused,
+      })]);
+      return failed ? 'verification_failed' : 'manual_review_required';
+    };
     if (result?.status === 'success') {
       const paidAt = paymentTime(result);
       if (!matches || !integer(result.id, 1, Number.MAX_SAFE_INTEGER) || paidAt === null
         || paidAt < order.createdAt || paidAt > now) {
-        return reviewing ? 'manual_review_required' : this.review(row, 'verification-mismatch');
+        return reviewing ? recordAttempt(false) : this.review(row, 'verification-mismatch');
       }
       const claim = 'checkout_paid/' + result.id;
       const existing = await this.store.get(claim);
       if (existing && (existing.data.orderId !== id || existing.data.reference !== order.reference
         || existing.data.amount !== order.quote.total || existing.data.paidAt !== paidAt))
-        return reviewing ? 'manual_review_required' : this.review(row, 'payment-already-claimed');
+        return reviewing ? recordAttempt(false) : this.review(row, 'payment-already-claimed');
       if (!existing) await this.store.attest(claim, {
         orderId: id, reference: order.reference, amount: result.amount, currency: 'GHS', paidAt, domain: 'test',
       });
@@ -228,8 +238,10 @@ export class Orders {
       await this.transition(row, { ...evidence, payment: 'paid', hold: 'sold', nextAt: paused }, 'payment-verified');
       return 'verified_paid';
     }
-    if (reviewing) return 'manual_review_required';
-    if (matches && ['failed', 'abandoned'].includes(result.status)) {
+    const pending = matches && ['pending','ongoing','processing','queued'].includes(result.status);
+    const rejected = matches && ['failed','abandoned'].includes(result.status);
+    if (reviewing) return recordAttempt(!pending && !rejected);
+    if (rejected) {
       if (webhook) return this.review(row, 'success-event-conflicts-with-verification');
       if (order.payment === 'pending') {
         await this.transition(row, { hold: 'released', payment: order.cancelRequested ? 'cancelled' : 'failed',
@@ -237,11 +249,13 @@ export class Orders {
       }
       return 'verified_failed';
     }
-    const failed = !matches || !['pending','ongoing','processing','queued'].includes(result?.status);
+    // A prior failure/cancellation has no routine poll. The notification owns
+    // its next retry, including when the provider temporarily returns pending.
+    const failed = !pending;
+    if (webhook && order.payment !== 'pending') return recordAttempt(failed);
     const failures = failed ? order.failures + 1 : 0;
     const setup = order.initialization !== 'ready';
     const escalated = setup && now >= order.expiresAt;
-    const isolated = ['unknown-reference', 'ambiguous'].includes(scope);
     const reason = scope === 'unknown-reference' ? 'reference-unconfirmed' : 'initialization-investigation';
     const retry = {
       lastAttempt: now, failures, faultAt: failed && !isolated ? Math.min(order.faultAt, now) : paused,
@@ -252,6 +266,16 @@ export class Orders {
       initialization: order.initialization === 'attempting' ? 'uncertain' : order.initialization,
       nextAt: now + (failed ? delay(failures) : order.hold === 'held' ? pendingRetry : 30 * pendingRetry),
     };
+    if (!webhook && !setup) {
+      if (order.exception === 'notification-pending' || order.exception === 'verification-outstanding') {
+        // Polling must never replace an outstanding financial investigation.
+        delete retry.exception;
+        delete retry.exceptionAt;
+      } else if (pending && order.exception === 'verification-retry') {
+        retry.exception = '';
+        retry.exceptionAt = paused;
+      }
+    }
     if (!failed && now >= order.expiresAt) retry.nextAt = now + 30 * pendingRetry;
     if (escalated && !webhook && isolated) retry.nextAt = now + 6 * 3600000;
     if (order.hold === 'held' && now >= order.expiresAt) {
@@ -259,7 +283,7 @@ export class Orders {
     } else if (order.hold === 'released' && now >= order.expiresAt + lateWindow && !failed && !webhook && !setup) {
       // End routine polling only. A signed success event retains its own queue.
       await this.store.commit([write(row, { ...order, ...retry, nextAt: paused, exception: 'verification-outstanding', exceptionAt: now, exceptionResolved:false }),
-        audit(id, 'manual-verification-required', now)]);
+        audit(id, 'manual-verification-required')]);
     } else {
       if (order.hold === 'held') retry.nextAt = Math.min(order.expiresAt, retry.nextAt);
       await this.store.commit([write(row, { ...order, ...retry })]);
@@ -284,7 +308,7 @@ export class Orders {
       next.exceptionAt = paused;
       next.exception = '';
     }
-    const writes = [write(row, next), audit(row.id, action, this.now())];
+    const writes = [write(row, next), audit(row.id, action)];
 
     if (order.hold === 'held' && next.hold !== 'held') {
       await Promise.all(order.productIds.map(async (id) => {

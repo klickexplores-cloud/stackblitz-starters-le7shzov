@@ -1098,6 +1098,93 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     await denied(updateDoc(orderRef, { refundReview: true }));
   });
 
+  await t.test('Worker and staff use server timestamps and immutable mixed audit pages have stable ties', async () => {
+    const server = await createServer({ configFile:false, server:{ middlewareMode:true,watch:null,ws:false } });
+    try {
+      const {auditQuery,mergeAudit} = await server.ssrLoadModule('/src/services/orderQueues.ts');
+      const existing = (await getDocs(collection(admin,'checkout_audit'))).docs;
+      assert.ok(existing.some(d=>d.data().actor === ''));
+      assert.ok(existing.some(d=>d.data().actor === 'checkout-reviewer'));
+      assert.ok(existing.every(d=>typeof d.data().at.toMillis === 'function'));
+      const events = Array.from({length:85},(_,i)=>({
+        id:'mixed-'+String(i).padStart(3,'0'), ms:Date.UTC(2026,0,1)+Math.floor(i/30)*86400000,
+      }));
+      for(const [i,{id,ms}] of events.entries()) {
+        await fixture('checkout_audit/'+id,{
+          order:{stringValue:'mixed'}, action:{stringValue:'historical'},
+          at:i%2 ? {timestampValue:new Date(ms).toISOString()} : {integerValue:String(ms)},
+        });
+      }
+      const readPages = async () => {
+        let cursor;
+        const ids = [];
+        do {
+          const [modern,legacy] = await Promise.all(['current','legacy'].map(kind=>
+            getDocs(auditQuery(admin,'mixed',kind,cursor))));
+          assert.ok(modern.size<=26 && legacy.size<=26);
+          const page = mergeAudit(modern.docs,legacy.docs,cursor);
+          ids.push(...page.entries.map(d=>d.id));
+          assert.ok(ids.length<=events.length);
+          cursor = page.next;
+        } while(cursor);
+        return ids;
+      };
+      const expected = events.map(e=>e.id).reverse();
+      assert.deepEqual(await readPages(),expected);
+      assert.deepEqual(await readPages(),expected);
+      await denied(updateDoc(doc(admin,'checkout_audit/mixed-000'),{at:serverTimestamp()}));
+      await denied(getDocs(auditQuery(guest,'mixed','legacy')));
+    } finally { await server.close(); }
+  });
+
+  await t.test('provider retry telemetry preserves review decisions, financial evidence and private notifications',async()=>{
+    const env = {FIREBASE_PROJECT_ID:projectId,FIREBASE_API_KEY:'demo-key'};
+    const owner = checkoutEmulator(env), store = checkoutEmulator(env);
+    owner.session = {token:'owner',expiry:Date.now()+60000};
+    const session = sub => ({token:createMockUserToken({sub},projectId),expiry:Date.now()+60000});
+    store.session = session('checkout-worker');
+    store.verifier.session = session('verifier');
+    await owner.commit([{path:'products/retry-jacket', data:{...stockProduct,slug:'retry-jacket'}}]);
+    const input = {...purchase,lines:[{...purchase.lines[0],productId:'retry-jacket'}]};
+    let now = Date.now();
+    const provider = new FakePaystack(), orders = new Orders(store,provider,()=>now);
+    const token = guestKey(), id = await hash(token);
+    const {reference} = await orders.create({...input,version:(await orders.quote(input)).version},token,'recovery');
+    const get = async () => (await store.get('checkout_orders/'+id)).data;
+    provider.failVerification = true;
+    now+=60000;
+    await orders.reconcile(id);
+    assert.equal((await get()).exception,'verification-retry');
+    provider.failVerification = false;
+    now=(await get()).nextAt;
+    await orders.reconcile(id);
+    assert.equal((await get()).exceptionAt,Number.MAX_SAFE_INTEGER);
+    assert.equal((await get()).payment,'pending');
+    await orders.acceptEvent({event:'charge.success',data:{reference,domain:'test'}});
+    provider.result(reference,{status:'failed'});
+    await orders.recover();
+    const investigation = await get();
+    assert.equal(investigation.payment,'review');
+    const row = await store.get('checkout_orders/'+id);
+    await assert.rejects(store.commit([{path:row.path,previous:row,data:{...row.data,exception:'',lastAttempt:now+1}}]));
+    provider.failVerification = true;
+    now+=120000;
+    const health = await orders.recover();
+    assert.equal(health.verificationFailures,1);
+    assert.equal(health.healthy,false);
+    assert.equal((await get()).exception,investigation.exception);
+    assert.equal((await get()).faultAt,now);
+    provider.failVerification = false;
+    provider.result(reference,{status:'success',id:9001});
+    now+=240000;
+    const recovered = await orders.recover();
+    assert.equal(recovered.verifiedLate,1);
+    assert.equal(recovered.healthy,true);
+    assert.equal((await get()).exception,'late-or-cancelled-payment');
+    assert.equal((await get()).hold,'released');
+    assert.equal((await store.get('products/retry-jacket')).data.sizes[0].stock,1);
+  });
+
   await t.test('bounded CMS queues find old and multiple exceptions among 230 orders, including refunds and malformed records', async () => {
     const server = await createServer({ configFile:false, server:{ middlewareMode:true,watch:null,ws:false } });
     try {
