@@ -63,6 +63,8 @@ export function moveStock(record, lines, direction) {
   return next;
 }
 
+export const town = (name) => clean(name, 80).normalize('NFKD').toLowerCase().replace(/[\p{M} .’'_-]/gu, '');
+
 export async function priceCart(store, input) {
   if (!Array.isArray(input?.lines) || !integer(input.lines.length, 1, 10) || !identifier(input.zone)) {
     throw new CheckoutError(422, 'Choose a delivery zone and review your cart. Checkout supports up to ten item lines.');
@@ -76,15 +78,19 @@ export async function priceCart(store, input) {
   if (ids.length > 3 || sum(picks.map((item) => item.quantity)) > 20) {
     throw new CheckoutError(422, 'Test checkout supports up to three products and twenty pieces per order.');
   }
-  const [zone, ...products] = await Promise.all([store.get('checkout_zones/' + input.zone), ...ids.map((id) => store.get('products/' + id))]);
-  const delivery = zone?.data;
-  const city = clean(input.city, 80).toLowerCase();
-  if (!city || !Array.isArray(delivery?.cities) || delivery.cities.length > 12
-    || !delivery.cities.some((name) => clean(name, 80).toLowerCase() === city)
+  // Read the global revision first. Every zone write advances it in the same batch.
+  const revision = await store.get('checkout_config/zones');
+  const page = await store.list('checkout_zones', undefined, { limit: 30 });
+  const city = town(input.city);
+  const matches = page.records.filter(({ data }) => data.enabled === true &&
+    Array.isArray(data.cities) && data.cities.some((name) => town(name) === city));
+  const zone = matches[0], delivery = zone?.data;
+  if (!revision || page.cursor || !city || matches.length !== 1 || zone.id !== input.zone || delivery.cities.length > 12
     || delivery?.enabled !== true || !clean(delivery.label, 70) || !integer(delivery.fee, 0, maxTotal)
     || !integer(delivery.freeAbove, 0, maxTotal)) {
     throw new CheckoutError(422, 'Delivery to this location needs confirmation from our team.');
   }
+  const products = await Promise.all(ids.map((id) => store.get('products/' + id)));
   const lines = picks.map((item) => {
     const product = products[ids.indexOf(item.productId)]?.data;
     if (product?.status !== 'published' || !clean(product.name, 150)) throw unavailable();
@@ -104,7 +110,7 @@ export async function priceCart(store, input) {
   const total = subtotal + fee;
   if (!integer(total, 1, maxTotal)) throw new CheckoutError(422, 'Contact us to place an order of this value.');
   const quote = { lines, subtotal, fee, total, currency: 'GHS', zone: input.zone, zoneLabel: delivery.label };
-  return { quote, version: await hash(JSON.stringify(quote)), products, zone };
+  return { quote, version: await hash(JSON.stringify(quote)), products, zone, revision };
 }
 
 const sum = (values) => values.reduce((total, value) => total + value, 0);

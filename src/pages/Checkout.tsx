@@ -23,6 +23,7 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
   const { lines, remove } = useCart();
   const [token, setToken] = useState(existing);
   const [zones, setZones] = useState<DeliveryZone[]>([]);
+  const [zoneRequest, retryZones] = useState(0);
   const [zone, setZone] = useState('');
   const [city, setCity] = useState('');
   const [quote, setQuote] = useState<Quote>();
@@ -38,12 +39,12 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
   const confirmedQuote = quote && quotedCart === cartKey ? quote : undefined;
 
   useEffect(() => {
-    if (!checkoutUrl) return;
+    if (!checkoutUrl || resume) return;
     let active = true;
     checkoutRequest<DeliveryZone[]>('/zones').then((value) => { if (active) setZones(value); })
       .catch((failure) => { if (active) setMessage(issue(failure)); });
     return () => { active = false; };
-  }, []);
+  }, [zoneRequest, resume]);
 
   useEffect(() => {
     if (!checkoutUrl || !token || !resume) return;
@@ -51,6 +52,7 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
     const check = () => checkoutRequest<GuestOrder>('/refresh', {}, token)
       .then((value) => { if (active) setOrder(value); })
       .catch((failure) => { if (active) {
+        if (failure instanceof CheckoutRequestError && failure.status === 404) setOrder(undefined);
         setNotFound(failure instanceof CheckoutRequestError && failure.status === 404);
         setMessage(issue(failure));
       } });
@@ -127,6 +129,8 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
         <p className="mt-3">{money(order.total / 100)}</p>
         {order.payment === 'paid' && <p className="mt-3">Your payment has been verified. We’ll use your contact details to arrange delivery.</p>}
         {order.payment === 'review' && <p className="mt-3">Please contact us with your reference before attempting another payment.</p>}
+        {order.payment === 'pending' && (order.released || order.initialization !== 'ready') &&
+          <p className="mt-3">{order.released ? 'Your stock reservation ended.' : 'We could not confirm your payment link.'} We’re checking this reference. Contact us before paying again.</p>}
         {order.cancelRequested && order.payment === 'pending' && <p className="mt-3">Cancellation requested. We’re checking for a payment before releasing stock.</p>}
       </>}
       {message && <p role="alert" className="mt-3 text-burgundy">{message}</p>}
@@ -134,13 +138,14 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
         {order?.authorization && <button className="btn-solid" onClick={() => {
           try { goToPaystack(order.authorization!); } catch (failure) { setMessage(issue(failure)); }
         }}>Continue to Paystack</button>}
-        {order?.payment === 'pending' && !order.cancelRequested && <button className="btn-pill" disabled={busy} onClick={() => void cancel()}>Request cancellation</button>}
+        {order?.payment === 'pending' && !order.released && !order.cancelRequested && <button className="btn-pill" disabled={busy} onClick={() => void cancel()}>Request cancellation</button>}
         {order && ['cancelled', 'expired', 'failed', 'paid'].includes(order.payment) && <button className="btn-pill" onClick={() => {
           sessionStorage.removeItem(checkoutSessionKey);
           setToken(''); setOrder(undefined); setResume(false); setMessage('');
         }}>Start a new checkout</button>}
+        {notFound && <p>Guest access may have expired. If you attempted payment, contact us before trying again.</p>}
         {notFound && <button className="btn-pill" onClick={() => {
-          setNotFound(false); setResume(false); setMessage('');
+          sessionStorage.removeItem(checkoutSessionKey); setToken(''); setNotFound(false); setResume(false); setMessage('');
         }}>Return to checkout form</button>}
         <Link className="btn-pill" to="/shop">Continue shopping</Link>
       </div>
@@ -166,6 +171,9 @@ export default function Checkout({ returned = false }: { returned?: boolean }) {
             </select>
           </label>
         </div>
+        {!zones.length && message && <button type="button" className="btn-pill" onClick={() => {
+          setMessage(''); retryZones((value) => value + 1);
+        }}>Reload delivery zones</button>}
         <p className="text-sm">Outside the available delivery zones? <Link className="underline" to="/contact">Contact us to confirm delivery</Link>.</p>
         <label className="block text-sm">Delivery notes (optional)<textarea name="notes" maxLength={250} className="field mt-2" /></label>
         {message && <p role="alert" className="text-sm text-burgundy">{message}</p>}

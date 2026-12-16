@@ -46,7 +46,7 @@ export class PaystackTest {
 export async function verifySignature(headers, bytes, env, now) {
   const modern = headers.get('paystack-signature');
   let signatures, keys, message;
-  if (modern) {
+  if (modern !== null) {
     if (env.PAYSTACK_TIMESTAMPED_SIGNATURE_CONFIRMED !== 'true') return false;
     const fields = /^t=(\d{10}),(v1=[a-fA-F0-9]{128}(?:,v1=[a-fA-F0-9]{128}){0,2})$/.exec(modern);
     if (!fields || Math.abs(now - Number(fields[1]) * 1000) > 300_000) return false;

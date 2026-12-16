@@ -1,16 +1,38 @@
 import { MediaFirestore, MediaError } from '../media-worker/firebase.mjs';
 
-export class CheckoutFirestore extends MediaFirestore {
+import { checkIdentity, matchesStage } from './isolation.mjs';
+
+class ScopedStore extends MediaFirestore {
+  async writer() {
+    const token = await super.writer();
+    if (this.uid) checkIdentity(token, this.env.FIREBASE_PROJECT_ID, this.uid);
+    return token;
+  }
+}
+
+export class CheckoutFirestore extends ScopedStore {
   constructor(env, fetcher) {
+    const emulator = fetcher && env.FIREBASE_PROJECT_ID?.startsWith('demo-');
+    if (!emulator && !matchesStage(env)) throw new Error('Checkout staging is locked');
     super({ ...env, FIREBASE_MEDIA_WRITER_EMAIL: env.FIREBASE_CHECKOUT_WRITER_EMAIL,
       FIREBASE_MEDIA_WRITER_PASSWORD: env.FIREBASE_CHECKOUT_WRITER_PASSWORD }, fetcher);
+    this.verifier = new ScopedStore({ ...env, FIREBASE_MEDIA_WRITER_EMAIL: env.FIREBASE_CHECKOUT_VERIFIER_EMAIL,
+      FIREBASE_MEDIA_WRITER_PASSWORD: env.FIREBASE_CHECKOUT_VERIFIER_PASSWORD }, fetcher);
+    if (!emulator) {
+      this.uid = env.CHECKOUT_WRITER_UID;
+      this.verifier.uid = env.CHECKOUT_VERIFIER_UID;
+    }
   }
 
-  async due(collection, now, max = 8) {
+  async attest(path, data) {
+    await this.verifier.commit([{ path, data }]);
+  }
+
+  async due(collection, now, max = 8, field = 'nextAt') {
     const response = await this.request(this.base + ':runQuery', await this.writer(), 'POST', {
       structuredQuery: {
         from: [{ collectionId: collection }],
-        where: { fieldFilter: { field: { fieldPath: 'nextAt' }, op: 'LESS_THAN_OR_EQUAL', value: { integerValue: String(now) } } },
+        where: { fieldFilter: { field: { fieldPath: field }, op: 'LESS_THAN_OR_EQUAL', value: { integerValue: String(now) } } },
         limit: max,
       },
     });

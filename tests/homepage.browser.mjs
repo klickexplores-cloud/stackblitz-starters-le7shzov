@@ -44,7 +44,8 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   let actualOrigin = '';
   let checkoutTime = fixture;
   const checkoutEnv = {
-    ...workerEnv, FIREBASE_CHECKOUT_WRITER_EMAIL: 'checkout-browser-' + fixture + '@example.test',
+    ...workerEnv, FIREBASE_CHECKOUT_VERIFIER_EMAIL:'verifier-' + fixture + '@example.test',
+    FIREBASE_CHECKOUT_VERIFIER_PASSWORD:'isolated-fake-verifier', FIREBASE_CHECKOUT_WRITER_EMAIL: 'checkout-browser-' + fixture + '@example.test',
     FIREBASE_CHECKOUT_WRITER_PASSWORD: 'isolated-checkout-writer-password', CHECKOUT_MODE: 'test',
     CHECKOUT_STOREFRONT_ORIGIN: checkoutOrigin, CHECKOUT_RECOVERY_ENABLED: 'true',
     CHECKOUT_RATE_SECRET: 'synthetic-checkout-rate-key-in-chromium', PAYSTACK_TEST_SECRET: 'sk_test_synthetic_browser_fixture',
@@ -635,6 +636,12 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     });
     assert.ok(writer.ok, await writer.clone().text());
     await put('checkout_operators/' + (await writer.json()).localId, asFields({enabled:true}));
+    const verifier = await fetch('http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo-key', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+        email:checkoutEnv.FIREBASE_CHECKOUT_VERIFIER_EMAIL, password:checkoutEnv.FIREBASE_CHECKOUT_VERIFIER_PASSWORD, returnSecureToken:true }),
+    });
+    await put('checkout_verifiers/' + (await verifier.json()).localId, asFields({enabled:true}));
+    await put('checkout_config/zones', asFields({revision:1}));
     await put('checkout_zones/accra', asFields(deliveryZone));
     await put('products/checkout-jacket', asFields({ ...stockProduct, categoryId:'browser-category', description:'Synthetic checkout jacket',
       specs:[], featured:false, bestSeller:false, isNew:false }));
@@ -654,6 +661,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await customer.field('Telephone','0240000000');
     await customer.field('Street address and landmark','Test Lane 1');
     await customer.field('Town or city','Accra');
+    await customer.wait("!!document.querySelector('select[name=zone] option[value=accra]')", 'delivery zones loaded');
     await customer.field('Ghana delivery zone','accra');
     await press(customer,'Review final total');
     await customer.text('115.25');

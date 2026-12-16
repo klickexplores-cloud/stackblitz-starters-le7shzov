@@ -22,7 +22,7 @@ export class FakePaystack {
     this.initializeCalls++;
     if (this.failInitialization) throw new MediaError(503, 'Simulated initialization outage.');
     this.attempts.set(order.reference, {
-      domain: 'test', reference: order.reference, amount: order.quote.total, currency: 'GHS', status: 'pending', id: this.initializeCalls,
+      paid_at: new Date(order.createdAt).toISOString(), domain: 'test', reference: order.reference, amount: order.quote.total, currency: 'GHS', status: 'pending', id: this.initializeCalls,
     });
     return 'https://checkout.paystack.com/' + order.reference;
   }
@@ -37,6 +37,7 @@ export class FakeCheckoutDatabase extends FakeMediaDatabase {
   constructor() {
     super();
     this.seed('products/checkout-jacket', stockProduct);
+    this.seed('checkout_config/zones', { revision: 1 });
     this.seed('checkout_zones/accra', deliveryZone);
   }
   async commit(writes) {
@@ -47,9 +48,14 @@ export class FakeCheckoutDatabase extends FakeMediaDatabase {
       if (!verify) this.seed(path, mask ? { ...this.records.get(path).data, ...data } : data);
     }
   }
-  async due(collection, now, limit) {
-    return [...this.records.values()].filter((row) => row.path.startsWith(collection + '/') && row.data.nextAt <= now)
-      .sort((a, b) => a.data.nextAt - b.data.nextAt).slice(0, limit).map(({ id }) => id);
+  async list(path, token, options) {
+    this.roles.set('fixture', true);
+    return super.list(path, 'fixture', options);
+  }
+  async attest(path, data) { await this.commit([{ path, data }]); }
+  async due(collection, now, limit, field = 'nextAt') {
+    return [...this.records.values()].filter((row) => row.path.startsWith(collection + '/') && row.data[field] <= now)
+      .sort((a, b) => a.data[field] - b.data[field]).slice(0, limit).map(({ id }) => id);
   }
 }
 

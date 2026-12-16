@@ -66,7 +66,7 @@ test('expiry runs independently of the browser and late success stays out of ful
   advance(15 * 60_000);
   provider.failVerification = true;
   await orders.recover();
-  assert.equal((await orders.guest(key, 'status')).payment, 'expired');
+  assert.equal((await orders.guest(key, 'status')).payment, 'pending');
   assert.equal((await store.get('products/checkout-jacket')).data.sizes[0].stock, 1);
   provider.failVerification = false;
   provider.result(order.reference, { status: 'success' });
@@ -197,4 +197,250 @@ test('new checkouts fail closed when the recovery heartbeat is missing or stale'
   advance(180_001);
   assert.equal((await send()).status, 503);
   assert.equal(provider.initializeCalls, 0);
+});
+
+const rows = (store, collection) => [...store.records.values()].filter(({path}) => path.startsWith(collection + '/'));
+const notification = (reference) => ({event:'charge.success', data:{domain:'test', reference}});
+
+test('eight days offline release stock exactly once without consuming the signed success obligation', async () => {
+  const {store, orders, provider, create, advance} = setup();
+  const {reference} = await create();
+  provider.result(reference, {status:'success'});
+  provider.failVerification = true;
+  await orders.acceptEvent(notification(reference));
+  advance(960000);
+  for (const interval of [8 * 86400000, 3600000]) {
+    assert.equal((await orders.recover()).healthy, false);
+    assert.equal(rows(store,'checkout_events')[0].data.processedAt, undefined);
+    assert.equal(rows(store,'checkout_orders')[0].data.payment,'pending');
+    assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
+    advance(interval);
+  }
+  await orders.acceptEvent(notification(reference));
+  provider.failVerification = false;
+  await orders.recover();
+  await orders.acceptEvent(notification(reference));
+  assert.equal(rows(store,'checkout_events').length,1);
+  assert.equal(rows(store,'checkout_events')[0].data.outcome,'verified_late');
+  assert.equal(rows(store,'checkout_orders')[0].data.payment,'review');
+  assert.equal(rows(store,'checkout_orders')[0].data.fulfillment,'unfulfilled');
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
+});
+
+test('verification survives interruption after evidence and after sale but before event completion', async () => {
+  const {store, provider, orders, create, advance} = setup();
+  const {reference} = await create();
+  provider.result(reference, {status:'success'});
+  await orders.acceptEvent(notification(reference));
+  const commit = store.commit.bind(store);
+  let interrupt = 'sold';
+  store.commit = async (writes) => {
+    if (writes.some(({data}) => interrupt === 'sold' ? data?.hold === 'sold' : interrupt === 'event' && data?.processedAt)) {
+      interrupt = interrupt === 'sold' ? 'event' : '';
+      throw Error('interrupted');
+    }
+    await commit(writes);
+  };
+  for (let i=0; i<3; i++) { await orders.recover(); advance(300000); }
+  assert.equal(rows(store,'checkout_paid').length,1);
+  assert.equal(rows(store,'checkout_events')[0].data.outcome,'verified_paid');
+  assert.equal(rows(store,'checkout_audit').filter(({data}) => data.action === 'payment-verified').length,1);
+  assert.equal(rows(store,'checkout_stock')[0].data.count,0);
+});
+
+test('reservation boundary uses paid_at, response time and a current reservation', async () => {
+  for (const [elapsed,paid,expected] of [[899999,899999,'paid'],[900000,900000,'review'],[901000,901000,'review'],
+    [901000,899000,'review'],[70000,null,'review'],[70000,'bad','review'],[70000,-1,'review'],[70000,71000,'review']]) {
+    const {store, provider, orders, create, time, advance} = setup();
+    const start = time(), {reference} = await create();
+    const verify = provider.verify.bind(provider);
+    provider.verify = async (ref) => {
+      advance(2000);
+      return {...await verify(ref), status:'success', paid_at: typeof paid === 'number' ? new Date(start+paid).toISOString() : paid};
+    };
+    advance(elapsed-2000);
+    await orders.recover();
+    assert.equal(rows(store,'checkout_orders')[0].data.payment,expected);
+    assert.equal(rows(store,'products')[0].data.sizes[0].stock,expected === 'paid' ? 0 : 1);
+  }
+});
+
+test('a concurrent cancellation invalidates in-flight approval and late release is idempotent', async () => {
+  const {store, provider, orders, create, advance} = setup();
+  const key = guestKey(), {reference} = await create(key);
+  const row = rows(store,'checkout_orders')[0];
+  provider.result(reference, {status:'success'});
+  const verify = provider.verify.bind(provider);
+  provider.verify = async (ref) => {
+    provider.verify = verify;
+    await orders.guest(key,'cancel');
+    return verify(ref);
+  };
+  await assert.rejects(orders.reconcile(row.id,true), {status:409});
+  advance(900000);
+  await Promise.allSettled([orders.recover(),orders.recover()]);
+  assert.equal(rows(store,'checkout_orders')[0].data.payment,'review');
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
+});
+
+test('persistent release failures close admission without starving independent orders or events', async () => {
+  const {store, orders, worker, create, time, advance} = setup();
+  store.seed('products/checkout-jacket',{...stockProduct,sizes:[{label:'M',stock:16}]});
+  for (let i=0;i<16;i++) {
+    const quote = await orders.quote(purchase);
+    await orders.create({...purchase,version:quote.version}, guestKey(), 'source'+i);
+  }
+  const stuck = rows(store,'checkout_orders')[0].path, commit = store.commit.bind(store);
+  store.commit = async (writes) => {
+    if (writes.some(({path}) => path === stuck)) throw Error('persistent Firestore failure');
+    await commit(writes);
+  };
+  store.seed('checkout_events/stuck',{orderId:'nonexistent',nextAt:time(),attempts:0,receivedAt:time()});
+  advance(960000);
+  for (let i=0;i<28;i++) {
+    await worker.scheduled(null,config);
+    const health = (await store.get('checkout_health/current')).data;
+    assert.equal(health.healthy,false);
+    assert.ok(health.hold <= time());
+    advance(60000);
+  }
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,15);
+  assert.ok(rows(store,'checkout_events')[0].data.attempts > 1);
+  store.commit = commit;
+  await worker.scheduled(null,config);
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,16);
+  assert.equal((await store.get('checkout_health/current')).data.healthy,false);
+});
+
+test('concurrent recovery leases and resumption after interrupted Cron', async () => {
+  const {store, worker, create, advance} = setup();
+  await create();
+  advance(960000);
+  const due = store.due.bind(store);
+  store.due = async () => { throw Error('queue unavailable'); };
+  await assert.rejects(worker.scheduled(null,config));
+  assert.equal((await store.get('checkout_health/current')).data.healthy,false);
+  advance(121000);
+  store.due = due;
+  await Promise.allSettled([worker.scheduled(null,config),worker.scheduled(null,config)]);
+  assert.equal((await store.get('checkout_health/current')).data.healthy,true);
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
+});
+
+test('initialization retries only URL persistence and resumes the original session', async () => {
+  const {store, provider, orders} = setup();
+  const key = guestKey(), input = {...purchase,version:(await orders.quote(purchase)).version};
+  const commit = store.commit.bind(store);
+  let failures = 2;
+  store.commit = async (writes) => {
+    if (writes[0].data?.authorization && failures-- > 0) throw Error('connection lost');
+    await commit(writes);
+  };
+  const result = await orders.create(input,key,'fixture');
+  assert.equal(result.initialization,'ready');
+  assert.ok(result.authorization);
+  assert.equal((await orders.create(input,key,'fixture')).authorization,result.authorization);
+  assert.equal(provider.initializeCalls,1);
+});
+
+test('ambiguous timeout and permanent persistence failure surface for staff and release the hold', async () => {
+  for (const timeout of [true,false]) {
+    const {store, provider, orders, advance} = setup();
+    const key = guestKey(), input = {...purchase,version:(await orders.quote(purchase)).version};
+    provider.failInitialization = timeout;
+    const commit = store.commit.bind(store);
+    store.commit = async (writes) => {
+      if (writes[0].data?.authorization) throw Error('unavailable');
+      await commit(writes);
+    };
+    if (timeout) assert.equal((await orders.create(input,key,'fixture')).initialization,'uncertain');
+    else await assert.rejects(orders.create(input,key,'fixture'), {status:503});
+    advance(960000);
+    await orders.recover();
+    const result = await orders.create(input,key,'fixture');
+    assert.equal(result.initialization,'uncertain');
+    assert.equal(result.released,true);
+    assert.equal(provider.initializeCalls,1);
+  }
+});
+
+test('ambiguous normalized towns and concurrent delivery edits fail closed', async () => {
+  const {orders,store,provider} = setup();
+  const quote = await orders.quote(purchase);
+  const zone = rows(store,'checkout_zones')[0].data;
+  for (const city of [' ACCRA ','Ac-cra','Áccra','AC CRA']) {
+    store.seed('checkout_zones/cheap',{...zone,fee:1,cities:[city]});
+    for (const id of ['accra','cheap']) await assert.rejects(orders.quote({...purchase,zone:id}), {status:422});
+  }
+  store.seed('checkout_zones/cheap',{...zone,enabled:false});
+  const attest = store.attest.bind(store);
+  store.attest = async (...input) => {
+    await attest(...input);
+    store.seed('checkout_config/zones',{revision:2});
+  };
+  await assert.rejects(orders.create({...purchase,version:quote.version},guestKey(),'fixture'),{status:409});
+  assert.equal(provider.initializeCalls,0);
+});
+
+test('guest access expires, can be revoked, and cannot be restored by replay', async () => {
+  for (const revoke of [true,false]) {
+    const {orders,store,create,advance} = setup();
+    const key = guestKey(), quote = await orders.quote(purchase), order = await create(key);
+    const row = rows(store,'checkout_orders')[0];
+    if (revoke) store.seed(row.path,{...row.data,revoked:true});
+    else advance(86400000);
+    for (const token of [key,guestKey(),order.reference]) await assert.rejects(orders.guest(token,'status'),{status:404});
+    await assert.rejects(orders.create({...purchase,version:quote.version},key,'fixture'),{status:404});
+  }
+});
+
+test('present empty or malformed modern signature never permits legacy downgrade', async () => {
+  const data = Buffer.from('{}'), env = {...config,PAYSTACK_ALLOW_LEGACY_SIGNATURE:'true'};
+  const digest = createHmac('sha512',config.PAYSTACK_TEST_SECRET).update(data).digest('hex');
+  for (const modern of ['', 'bad', 't=1,v1='+digest]) {
+    assert.equal(await verifySignature(new Headers({'paystack-signature':modern,'x-paystack-signature':digest}),data,env,Date.now()),false);
+  }
+});
+
+test('unapproved staging, production and wrong Firebase credentials cannot open checkout', async () => {
+  const {matchesStage, checkIdentity} = await import('../checkout-worker/isolation.mjs');
+  const stage = {project:'isolated-fixture',origin:host,writer:'writer',verifier:'verifier',contract:'timestamped'};
+  const env = {...config,FIREBASE_PROJECT_ID:stage.project,CHECKOUT_WRITER_UID:'writer',CHECKOUT_VERIFIER_UID:'verifier',
+    FIREBASE_API_KEY:'demo',FIREBASE_CHECKOUT_WRITER_EMAIL:'a',FIREBASE_CHECKOUT_WRITER_PASSWORD:'fixture',
+    FIREBASE_CHECKOUT_VERIFIER_EMAIL:'b',FIREBASE_CHECKOUT_VERIFIER_PASSWORD:'fixture',
+    CHECKOUT_LIMIT:{limit:()=>{}},CHECKOUT_GLOBAL_LIMIT:{limit:()=>{}}};
+  assert.equal(matchesStage(env,stage),true);
+  assert.equal(matchesStage(env),false);
+  assert.equal(matchesStage({...env,FIREBASE_PROJECT_ID:'klick-executive-collection'},stage),false);
+  assert.equal(matchesStage({...env,CHECKOUT_WRITER_UID:'other'},stage),false);
+  const token = 'x.'+btoa(JSON.stringify({sub:'writer',aud:stage.project,iss:'https://securetoken.google.com/'+stage.project}))+'.x';
+  assert.throws(()=>checkIdentity(token,stage.project,'verifier'));
+  assert.throws(()=>checkIdentity(token,'other','writer'));
+  assert.equal((await createCheckoutWorker().fetch(new Request(host+'/zones'),env)).status,503);
+});
+
+test('catalogue admission is bounded before zone, quote or reservation fan-out', async () => {
+  const {admitCatalogue} = await import('../checkout-worker/worker.mjs');
+  const {store,time} = setup();
+  for (let i=0;i<179;i++) await admitCatalogue(store,time());
+  const last = await Promise.allSettled([admitCatalogue(store,time()),admitCatalogue(store,time())]);
+  assert.equal(last.filter(({status}) => status==='fulfilled').length,1);
+  await assert.rejects(admitCatalogue(store,time()),{status:429});
+  await admitCatalogue(store,time()+86400000);
+});
+
+test('manual escalation never consumes a conflicting success event or permits later fulfillment', async () => {
+  const {orders, provider, create, advance, store} = setup();
+  const {reference} = await create();
+  provider.result(reference,{status:'failed'});
+  await orders.acceptEvent(notification(reference));
+  await orders.recover();
+  assert.equal(rows(store,'checkout_events')[0].data.processedAt,undefined);
+  assert.equal(rows(store,'checkout_orders')[0].data.payment,'review');
+  provider.result(reference,{status:'success'});
+  advance(180000);
+  await orders.recover();
+  assert.equal(rows(store,'checkout_events')[0].data.outcome,'verified_late');
+  assert.equal(rows(store,'checkout_orders')[0].data.hold,'released');
+  assert.equal(rows(store,'products')[0].data.sizes[0].stock,1);
 });

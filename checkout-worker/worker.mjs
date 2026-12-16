@@ -1,5 +1,6 @@
 import { MediaError } from '../media-worker/firebase.mjs';
 import { readBody } from '../media-worker/library.mjs';
+import { matchesStage } from './isolation.mjs';
 import { hash } from './catalogue.mjs';
 import { CheckoutFirestore } from './firebase.mjs';
 import { Orders } from './orders.mjs';
@@ -26,7 +27,26 @@ function parse(bytes) {
   catch { throw new MediaError(400, 'Invalid checkout request.'); }
 }
 
+// Bound anonymous catalogue fan-out separately from paid-order counters.
+// Edge limits run first. Re-read the cap once if simultaneous page loads race.
+export async function admitCatalogue(store, now, retry = true) {
+  const path = 'checkout_limits/catalogue-' + Math.floor(now / 86400000);
+  const previous = await store.get(path);
+  const count = previous?.data.count ?? 0;
+  if (!Number.isSafeInteger(count) || count < 0 || count >= 180)
+    throw new MediaError(429, 'Daily staging catalogue limit reached.');
+  try {
+    await store.commit([{ path, previous, data: { count: count + 1, createdAt: now } }]);
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    if (retry) return admitCatalogue(store, now, false);
+    throw new MediaError(429, 'Checkout is busy. Please try again shortly.');
+  }
+}
+
 export function createCheckoutWorker({ database, provider, now = Date.now } = {}) {
+  const synthetic = !!database && !!provider;
+  const active = (env) => enabled(env) && (synthetic || matchesStage(env));
   const service = (env) => new Orders(database ?? new CheckoutFirestore(env), provider ?? new PaystackTest(env), now);
   return {
     async fetch(request, env) {
@@ -39,7 +59,7 @@ export function createCheckoutWorker({ database, provider, now = Date.now } = {}
       };
       const json = (body, status = 200) => Response.json(body, { status, headers });
       try {
-        if (!enabled(env)) return json({ error: 'Checkout is currently unavailable.' }, 503);
+        if (!active(env)) return json({ error: 'Checkout is currently unavailable.' }, 503);
         if (path === '/webhook') {
           if (request.method !== 'POST') return json({ error: 'Method not allowed.' }, 405);
           const bytes = await readBody(request, 32_000);
@@ -51,8 +71,15 @@ export function createCheckoutWorker({ database, provider, now = Date.now } = {}
         if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: {
           ...headers, 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         } });
+        if (!synthetic) {
+          const key = request.headers.get('CF-Connecting-IP') || 'unknown';
+          if (!(await env.CHECKOUT_LIMIT.limit({ key })).success ||
+            !(await env.CHECKOUT_GLOBAL_LIMIT.limit({ key: 'checkout' })).success)
+            return json({ error: 'Please wait and try again.' }, 429);
+        }
         if (path === '/zones' && request.method === 'GET') {
           const store = database ?? new CheckoutFirestore(env);
+          await admitCatalogue(store, now());
           const page = await store.list('checkout_zones', undefined, { limit: 30 });
           if (page.cursor) throw new MediaError(503, 'Delivery zones need review.');
           return json(page.records.filter(({ data }) => data.enabled === true && typeof data.label === 'string')
@@ -68,26 +95,36 @@ export function createCheckoutWorker({ database, provider, now = Date.now } = {}
           return json({ error: 'Expected a JSON checkout request.' }, 415);
         }
         const input = parse(await readBody(request, 8192));
+        await admitCatalogue(orders.store, now());
         if (path === '/quote') return json(await orders.quote(input));
         const heartbeat = await orders.store.get('checkout_health/current');
-        if (env.CHECKOUT_ACCEPT_NEW !== 'true' || !Number.isSafeInteger(heartbeat?.data.at)
+        if (env.CHECKOUT_ACCEPT_NEW !== 'true' || heartbeat?.data.healthy !== true
+          || !(heartbeat.data.hold > now() && heartbeat.data.fault > now()
+            && heartbeat.data.event > now() - 180000 && heartbeat.data.due > now() - 120000) || !Number.isSafeInteger(heartbeat?.data.at)
           || heartbeat.data.at > now() || now() - heartbeat.data.at > 180_000) {
           return json({ error: 'New checkout is paused while payment recovery is checked.' }, 503);
         }
         const source = await hash(env.CHECKOUT_RATE_SECRET + ':' + (request.headers.get('CF-Connecting-IP') || 'unknown'));
-        return json(await orders.create(input, secret, source), 201);
+        return json(await orders.create(input, secret, source, heartbeat), 201);
       } catch (error) {
         if (error instanceof MediaError) return json({ error: error.message }, error.status);
         return json({ error: 'Checkout is temporarily unavailable. If you already attempted payment, check its status before retrying.' }, 503);
       }
     },
     async scheduled(_event, env) {
-      if (!enabled(env)) return;
+      if (!active(env)) return;
       const orders = service(env);
-      await orders.recover();
+
       const path = 'checkout_health/current';
       const previous = await orders.store.get(path);
-      await orders.store.commit([{ path, previous, data: { at: now() } }]);
+      if (previous?.data.running && now() - previous.data.at < 120000) return;
+      const turn = previous?.data.turn ?? 0;
+      const run = crypto.randomUUID();
+      await orders.store.commit([{ path, previous, data: { running: true, healthy: false, at: now(), run, turn } }]);
+      const lease = await orders.store.get(path);
+      if (lease?.data.run !== run) return;
+      const data = await orders.recover(turn);
+      await orders.store.commit([{ path, previous: lease, data }]);
     },
   };
 }

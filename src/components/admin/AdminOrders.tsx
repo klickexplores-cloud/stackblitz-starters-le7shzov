@@ -19,6 +19,8 @@ const statuses = ['pending', 'paid', 'review', 'failed', 'expired', 'cancelled']
 
 export default function AdminOrders() {
   const { database } = useAdmin();
+  const [health, setHealth] = useState<RecordData>({});
+  const [clock, setClock] = useState(Date.now);
   const [orders, setOrders] = useState<Entry[]>([]);
   const [zones, setZones] = useState<Entry[]>([]);
   const [selected, setSelected] = useState('');
@@ -38,7 +40,9 @@ export default function AdminOrders() {
     const cancelOrders = onSnapshot(query(collection(database, 'checkout_orders'), orderBy('createdAt', 'desc'), limit(50)),
       (list) => { setOrders(list.docs.map(wrapped)); setLoading(false); }, fail);
     const cancelZones = onSnapshot(query(collection(database, 'checkout_zones'), limit(30)), (list) => setZones(list.docs.map(wrapped)), fail);
-    return () => { cancelOrders(); cancelZones(); };
+    const cancelHealth = onSnapshot(doc(database, 'checkout_health/current'), (snapshot) => setHealth(record(snapshot.data())), () => setHealth({}));
+    const timer = window.setInterval(() => setClock(Date.now()), 15000);
+    return () => { window.clearInterval(timer); cancelHealth(); cancelOrders(); cancelZones(); };
   }, [database]);
 
   useEffect(() => {
@@ -66,7 +70,7 @@ export default function AdminOrders() {
 
   async function updateOrder(next: string) {
     const actor = auth?.currentUser?.uid;
-    if (!entry || !actor || busy || !window.confirm(next === 'refund-review' ? 'Flag this order for refund review?' : next === 'cancel-requested' ? 'Request cancellation of this order?' : 'Update this order’s fulfillment status?')) return;
+    if (!entry || !actor || busy || !window.confirm(next === 'revoke-session' ? 'Revoke access from the customer’s current checkout tab?' : next === 'refund-review' ? 'Flag this order for refund review?' : next === 'cancel-requested' ? 'Request cancellation of this order?' : 'Update this order’s fulfillment status?')) return;
     setBusy(true); setError(''); setMessage('');
     try {
       await runTransaction(database, async (transaction) => {
@@ -75,10 +79,10 @@ export default function AdminOrders() {
         if (!latest || latest.payment !== entry.data.payment || latest.fulfillment !== entry.data.fulfillment
           || latest.refundReview !== entry.data.refundReview || latest.cancelRequested !== entry.data.cancelRequested) throw new Error('The order changed. Review it again.');
         const audit = doc(collection(database, 'checkout_audit'));
-        transaction.update(order, { staffEvent: audit.id, ...(next === 'refund-review' ? { refundReview: true } : next === 'cancel-requested' ? { cancelRequested: true, authorization: null } : { fulfillment: next }) });
+        transaction.update(order, { staffEvent: audit.id, ...(next === 'revoke-session' ? { revoked:true } : next === 'refund-review' ? { refundReview: true } : next === 'cancel-requested' ? { cancelRequested: true, authorization: null } : { fulfillment: next }) });
         transaction.set(audit, { order: entry.id, action: next, actor, at: serverTimestamp() });
       });
-      setMessage(next === 'refund-review' ? 'Refund review flagged. No refund was sent.' : next === 'cancel-requested' ? 'Cancellation requested. Payment verification is still active.' : 'Fulfillment updated.');
+      setMessage(next === 'revoke-session' ? 'Guest access revoked.' : next === 'refund-review' ? 'Refund review flagged. No refund was sent.' : next === 'cancel-requested' ? 'Cancellation requested. Payment verification is still active.' : 'Fulfillment updated.');
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'The order could not be updated.'); }
     finally { setBusy(false); }
   }
@@ -104,6 +108,7 @@ export default function AdminOrders() {
           throw new Error('That zone changed or already exists. Open the latest version before saving.');
         }
         if (!zoneEdit && zones.length >= 30) throw new Error('The test environment supports at most 30 zones.');
+        transaction.set(doc(database, 'checkout_config/zones'), { updated: serverTimestamp() });
         transaction.set(ref, { label, cities, fee, freeAbove, enabled: fields.get('enabled') === 'on' });
       });
       setZoneEdit(undefined); setMessage('Delivery zone saved.');
@@ -113,6 +118,13 @@ export default function AdminOrders() {
 
   return <div className="space-y-6">
     <h1 className="text-4xl">Orders</h1>
+    <p role="status" className="break-words text-sm">
+      Recovery {health.healthy === true && clock - Number(health.at) <= 180000 ? 'operational' : 'paused or awaiting checks'} · Last check {date(health.at)}
+      {' · '}Processed {Number(health.progressed) || 0} · Failed {Number(health.failed) || 0}
+      {Number(health.hold) <= clock && ' · Oldest overdue reservation ' + date(health.hold)}
+      {Number(health.fault) <= clock && ' · Verification issue since ' + date(health.fault)}
+      {Number(health.event) <= clock && ' · Unresolved event since ' + date(health.event)}
+    </p>
     {error && <p role="alert" className="text-sm text-burgundy">{error}</p>}
     {message && <p role="status" className="text-sm">{message}</p>}
     <section className="space-y-4 rounded-xl bg-white p-4 sm:p-6" aria-label="Order overview">
@@ -143,6 +155,7 @@ export default function AdminOrders() {
         <div><h3 className="font-semibold">Payment and fulfillment</h3>
           <p>{amount(quote.total)} · {title(entry.data.payment)} · {title(entry.data.method)}</p>
           <p>{title(entry.data.fulfillment)} · Stock {title(entry.data.hold)}</p>
+          <p>Payment setup {title(entry.data.initialization)} · Recovery failures {Number(entry.data.failures) || 0}</p>
           {entry.data.cancelRequested === true && <p>Cancellation requested</p>}
           {entry.data.refundReview === true && <p>Refund review requested</p>}
           {text(entry.data.exception) && <p className="text-burgundy">Exception: {title(entry.data.exception)}</p>}
@@ -152,6 +165,7 @@ export default function AdminOrders() {
       {!!locks.length && <div className="space-y-1 text-sm"><h3 className="font-semibold">Inventory reservations</h3>{locks.map((lock) => <p key={lock.id}>{lock.id} · {Number(lock.data.count) || 0} held orders</p>)}
         <LinkToStock /></div>}
       <div className="flex flex-wrap gap-2">
+        {entry.data.revoked !== true && <button className={adminButton} disabled={busy} onClick={() => void updateOrder('revoke-session')}>Revoke guest access</button>}
         {entry.data.payment === 'pending' && entry.data.hold === 'held' && entry.data.cancelRequested !== true &&
           <button className={adminButton} disabled={busy} onClick={() => void updateOrder('cancel-requested')}>Request cancellation</button>}
         {action && <button className={adminButton} disabled={busy} onClick={() => void updateOrder(action)}>Mark {action}</button>}

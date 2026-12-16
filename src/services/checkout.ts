@@ -30,6 +30,8 @@ export interface GuestOrder {
   reference: string;
   payment: 'pending' | 'paid' | 'review' | 'cancelled' | 'expired' | 'failed';
   fulfillment: string;
+  initialization: 'ready' | 'attempting' | 'uncertain';
+  released: boolean;
   authorization: string | null;
   total: number;
   cancelRequested: boolean;

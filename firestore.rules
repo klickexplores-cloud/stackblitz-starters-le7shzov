@@ -639,6 +639,45 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/checkout_operators/$(request.auth.uid)).data.enabled == true;
     }
 
+    function isCheckoutVerifier() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/checkout_verifiers/$(request.auth.uid)).data.enabled == true
+        && !exists(/databases/$(database)/documents/checkout_operators/$(request.auth.uid));
+    }
+
+    match /checkout_permits/{permit} {
+      allow create: if isCheckoutVerifier() && request.resource.data.phase in ['held','released']
+        && request.resource.data.until <= request.time.toMillis() + 60000;
+    }
+
+    function plannedStock(id, order) {
+      let plan = get(/databases/$(database)/documents/checkout_permits/$(order.permit)).data.stock[id];
+      let path = /databases/$(database)/documents/products/$(id);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      return before.sizes == plan.before.sizes && before.get('variantStock', []) == plan.before.variantStock
+        && after.sizes == plan.after.sizes && after.get('variantStock', []) == plan.after.variantStock
+        && plan.before != plan.after;
+    }
+
+    function validPermit(id, order) {
+      let plan = get(/databases/$(database)/documents/checkout_permits/$(order.permit)).data;
+      return plan.orderId == id && plan.phase == order.hold && plan.reference == order.reference
+        && plan.createdAt == order.createdAt && plan.quote == order.quote && plan.productIds == order.productIds && plan.until > request.time.toMillis();
+    }
+
+    function matchingLock(product, id, phase) {
+      let lock = getAfter(/databases/$(database)/documents/checkout_stock/$(product)).data;
+      return lock.orderId == id && lock.phase == phase;
+    }
+
+    function allLocks(id, order) {
+      let ids = order.productIds;
+      return matchingLock(ids[0], id, order.hold)
+        && (ids.size() < 2 || matchingLock(ids[1], id, order.hold))
+        && (ids.size() < 3 || matchingLock(ids[2], id, order.hold));
+    }
+
     function checkoutInventoryUnlocked(id) {
       let path = /databases/$(database)/documents/checkout_stock/$(id);
       return !exists(path) || get(path).data.count == 0;
@@ -661,7 +700,10 @@ service cloud.firestore {
     function validOrderCreate(id, value) {
       return id.matches('^[a-f0-9]{64}$') && value.keys().hasOnly(['fingerprint', 'reference', 'quote',
           'productIds', 'contact', 'payment', 'hold', 'fulfillment', 'authorization', 'cancelRequested',
-          'createdAt', 'expiresAt', 'nextAt'])
+          'createdAt', 'expiresAt', 'nextAt', 'holdUntil', 'initialization', 'permit', 'failures', 'faultAt', 'guestUntil'])
+        && value.holdUntil == value.expiresAt && value.expiresAt == value.createdAt + 900000
+        && value.guestUntil == value.createdAt + 86400000 && value.initialization == 'attempting'
+        && validPermit(id,value) && allLocks(id,value)
         && value.reference.matches('^klick-[a-f0-9]{32}$')
         && getAfter(/databases/$(database)/documents/checkout_refs/$(value.reference)).data.orderId == id
         && value.quote.currency == 'GHS' && value.quote.total is int && value.quote.total > 0 && value.quote.total <= 5000000
@@ -675,7 +717,9 @@ service cloud.firestore {
       let before = resource.data;
       let after = request.resource.data;
       let event = getAfter(/databases/$(database)/documents/checkout_audit/$(after.staffEvent)).data;
-      return after.diff(before).affectedKeys().hasOnly(['fulfillment', 'refundReview', 'staffEvent', 'cancelRequested', 'authorization'])
+      return after.diff(before).affectedKeys().hasOnly(['fulfillment', 'refundReview', 'staffEvent', 'revoked', 'cancelRequested', 'authorization'])
+        && (after.get('revoked',false) == before.get('revoked',false)
+          || (event.action == 'revoke-session' && after.revoked == true))
         && after.staffEvent != before.get('staffEvent', '')
         && event.actor == request.auth.uid && event.order == id && event.at == request.time
         && ((after.fulfillment == before.fulfillment)
@@ -692,7 +736,16 @@ service cloud.firestore {
 
     function checkoutPaymentClaim(id, value) {
       let claim = getAfter(/databases/$(database)/documents/checkout_paid/$(string(value.get('providerId', 0)))).data;
-      return value.providerId is int && value.providerId > 0 && claim.orderId == id && claim.reference == value.reference;
+      return request.time.toMillis() < value.expiresAt && value.paidAt >= value.createdAt && value.paidAt < value.expiresAt
+        && claim.paidAt == value.paidAt && claim.amount == value.quote.total && claim.currency == 'GHS' && claim.domain == 'test'
+        && value.providerId is int && value.providerId > 0 && claim.orderId == id && claim.reference == value.reference;
+    }
+
+    function verifiedReview(id) {
+      let value = request.resource.data;
+      let claim = get(/databases/$(database)/documents/checkout_paid/$(string(value.providerId))).data;
+      return value.payment == 'review' && value.hold == 'released' && value.exception == 'late-or-cancelled-payment'
+        && claim.orderId == id && claim.reference == value.reference && claim.paidAt == value.paidAt;
     }
 
     match /checkout_orders/{id} {
@@ -700,11 +753,23 @@ service cloud.firestore {
       allow create: if isCheckoutWriter() && validOrderCreate(id, request.resource.data);
       allow update: if (isCheckoutWriter()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['payment', 'hold', 'authorization',
-          'cancelRequested', 'nextAt', 'exception', 'paidAt', 'method', 'providerId'])
+          'cancelRequested', 'nextAt', 'exception', 'paidAt', 'method', 'providerId', 'permit',
+          'holdUntil', 'failures', 'faultAt', 'initialization'])
+        && (!resource.data.cancelRequested || request.resource.data.cancelRequested)
+        && (!request.resource.data.cancelRequested || request.resource.data.payment != 'paid')
+        && (request.resource.data.hold == 'held' || request.resource.data.authorization == null)
+        && (request.resource.data.initialization == resource.data.initialization
+          || (resource.data.initialization == 'attempting' && request.resource.data.initialization in ['ready','uncertain']))
+        && (resource.data.hold == request.resource.data.hold
+          ? (resource.data.permit == request.resource.data.permit && resource.data.holdUntil == request.resource.data.holdUntil)
+          : (allLocks(id, request.resource.data) && request.resource.data.holdUntil == 9007199254740991
+            && (request.resource.data.hold == 'sold' || validPermit(id,request.resource.data))))
         && request.resource.data.payment in ['pending', 'paid', 'review', 'failed', 'expired', 'cancelled']
         && request.resource.data.hold in ['held', 'sold', 'released']
         && (resource.data.hold == 'held' || request.resource.data.hold == resource.data.hold)
-        && !(resource.data.payment in ['paid', 'review'])
+        && resource.data.payment != 'paid'
+        && (resource.data.payment != 'review' || (resource.data.exception != 'late-or-cancelled-payment' && verifiedReview(id)))
+        && (request.resource.data.get('exception','') != 'late-or-cancelled-payment' || verifiedReview(id))
         && (request.resource.data.payment != 'paid'
           || (resource.data.hold == 'held' && request.resource.data.hold == 'sold'
             && !resource.data.cancelRequested && checkoutPaymentClaim(id, request.resource.data)))
@@ -715,7 +780,7 @@ service cloud.firestore {
 
     match /checkout_stock/{id} {
       allow read: if isCheckoutWriter() || isAdministrator();
-      allow create, update: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['count', 'orderId'])
+      allow create, update: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['count', 'orderId', 'phase'])
         && request.resource.data.count is int && request.resource.data.count >= 0 && request.resource.data.count <= 999999
         && validCheckoutStockTransition(id);
     }
@@ -725,7 +790,8 @@ service cloud.firestore {
       let next = request.resource.data;
       let path = /databases/$(database)/documents/checkout_orders/$(next.orderId);
       let order = getAfter(path).data;
-      return id in order.productIds && (
+      return id in order.productIds && next.phase == order.hold
+        && (order.hold == 'sold' || plannedStock(id, order)) && (
         (next.count == before + 1 && !exists(path) && order.hold == 'held')
         || (next.count == before - 1 && get(path).data.hold == 'held' && order.hold in ['sold', 'released']));
     }
@@ -738,23 +804,41 @@ service cloud.firestore {
 
     match /checkout_paid/{id} {
       allow get: if isCheckoutWriter();
-      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId', 'reference'])
-        && validCheckoutPaymentClaim(id);
+      allow create: if isCheckoutVerifier() && validCheckoutPaymentClaim(id);
     }
 
     function validCheckoutPaymentClaim(id) {
       let claim = request.resource.data;
-      let order = getAfter(/databases/$(database)/documents/checkout_orders/$(claim.orderId)).data;
-      return order.reference == claim.reference && string(order.providerId) == id && order.payment in ['paid', 'review'];
+      let order = get(/databases/$(database)/documents/checkout_orders/$(claim.orderId)).data;
+      return id.matches('^[1-9][0-9]{0,15}$')
+        && claim.keys().hasOnly(['orderId','reference','amount','currency','domain','paidAt'])
+        && claim.domain == 'test' && claim.currency == 'GHS' && claim.paidAt is int
+        && order.reference == claim.reference && claim.amount == order.quote.total;
     }
 
     match /checkout_events/{id} {
-      allow read, create, update: if isCheckoutWriter();
+      allow read: if isCheckoutWriter();
+      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId','attempts','receivedAt','nextAt'])
+        && request.resource.data.attempts == 0 && request.resource.data.nextAt == request.resource.data.receivedAt;
+      allow update: if isCheckoutWriter() && resource.data.nextAt != 9007199254740991
+        && request.resource.data.orderId == resource.data.orderId
+        && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts','nextAt'])
+          && request.resource.data.attempts == resource.data.attempts + 1
+          && request.resource.data.nextAt <= request.time.toMillis() + 3660000)
+          || validEventResolution(request.resource.data));
+    }
+
+    function validEventResolution(value) {
+      let order = get(/databases/$(database)/documents/checkout_orders/$(value.orderId)).data;
+      return value.nextAt == 9007199254740991 && (
+        (value.processedAt is int && ((value.outcome == 'verified_paid' && order.payment == 'paid')
+          || (value.outcome == 'verified_late' && order.payment == 'review' && order.exception == 'late-or-cancelled-payment'
+            && get(/databases/$(database)/documents/checkout_paid/$(string(order.providerId))).data.orderId == value.orderId))));
     }
 
     match /checkout_health/current {
-      allow get: if isCheckoutWriter();
-      allow create, update: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['at'])
+      allow get: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isCheckoutWriter() && request.resource.data.healthy is bool
         && request.resource.data.at is int;
     }
 
@@ -767,13 +851,20 @@ service cloud.firestore {
       allow create: if isCheckoutWriter()
         || (isAdministrator() && request.resource.data.keys().hasOnly(['order', 'action', 'at', 'actor'])
           && request.resource.data.actor == request.auth.uid && request.resource.data.at == request.time
-          && request.resource.data.action in ['processing', 'dispatched', 'delivered', 'refund-review', 'cancel-requested']
+          && request.resource.data.action in ['processing', 'dispatched', 'delivered', 'refund-review', 'cancel-requested', 'revoke-session']
           && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.order)).data.staffEvent == id);
+    }
+
+    match /checkout_config/zones {
+      allow get: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isAdministrator() && request.resource.data.keys().hasOnly(['updated'])
+        && request.resource.data.updated == request.time;
     }
 
     match /checkout_zones/{id} {
       allow read: if isCheckoutWriter() || isAdministrator();
       allow create, update: if isAdministrator() && id.matches('^[a-z0-9-]{1,48}$')
+        && getAfter(/databases/$(database)/documents/checkout_config/zones).data.updated == request.time
         && request.resource.data.keys().hasOnly(['label', 'cities', 'fee', 'freeAbove', 'enabled'])
         && homeText(request.resource.data.label, 70) && request.resource.data.label.size() > 0
         && request.resource.data.cities is list && request.resource.data.cities.size() >= 1 && request.resource.data.cities.size() <= 12

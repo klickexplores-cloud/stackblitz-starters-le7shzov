@@ -968,7 +968,12 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     const provider = new FakePaystack();
     let now = Date.now();
     const orders = new Orders(store, provider, () => now);
-    await setDoc(doc(adminDb, 'checkout_zones', 'accra'), deliveryZone);
+    await fixture('checkout_verifiers/verifier', { enabled: { booleanValue: true } });
+    store.verifier.session = { token: createMockUserToken({ sub: 'verifier' }, projectId), expiry: Date.now() + 60_000 };
+    const zones = writeBatch(adminDb);
+    zones.set(doc(adminDb, 'checkout_config/zones'), { updated:serverTimestamp() });
+    zones.set(doc(adminDb, 'checkout_zones', 'accra'), deliveryZone);
+    await zones.commit();
     await setDoc(doc(adminDb, 'products', 'checkout-jacket'), { ...stockProduct, status:'draft' });
     const productRef = doc(adminDb, 'products', 'checkout-jacket');
     const productFixture = {
@@ -996,10 +1001,33 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     await denied(updateDoc(doc(client(writerId), 'products', 'checkout-jacket'), { name: 'Checkout writer cannot change catalogue descriptions' }));
     await denied(updateDoc(orderRef, { payment: 'paid' }));
     await denied(setDoc(doc(customer, 'checkout_operators', 'customer'), { enabled: true }));
+    const writerDb = client(writerId);
+    const writerOrder = doc(writerDb, 'checkout_orders', id);
+    await denied(setDoc(doc(writerDb, 'checkout_paid', '1'), {orderId:id, reference:reserved.reference}));
+    await denied(setDoc(doc(writerDb, 'checkout_permits', 'invalid'), {phase:'held'}));
+    await denied(updateDoc(writerOrder, { payment:'paid', hold:'sold', providerId:1, paidAt:now, holdUntil:Number.MAX_SAFE_INTEGER }));
+    await denied(updateDoc(writerOrder, { hold:'released', holdUntil:Number.MAX_SAFE_INTEGER }));
+    await denied(updateDoc(doc(writerDb, 'checkout_stock','checkout-jacket'), {count:0,phase:'released'}));
+    await denied(setDoc(doc(client('verifier'), 'checkout_paid', '7'), {
+      orderId:id, reference:reserved.reference, currency:'GHS', amount:1, paidAt:now, domain:'test',
+    }));
+    const realCommit = store.commit.bind(store);
+    store.commit = async (writes) => {
+      if (writes.some(({data}) => data?.hold === 'sold')) {
+        await assert.rejects(realCommit(writes.filter(({path}) => !path.startsWith('checkout_stock/'))));
+      }
+      await realCommit(writes);
+    };
+    await orders.acceptEvent({event:'charge.success',data:{reference:reserved.reference,domain:'test'}});
+    const eventKey = await hash('charge.success:' + reserved.reference);
+    await denied(updateDoc(doc(writerDb, 'checkout_events', eventKey), {
+      nextAt:Number.MAX_SAFE_INTEGER, processedAt:now, outcome:'verified_paid',
+    }));
     provider.result(reserved.reference, {status:'success', channel:'card'});
     now += 60_000;
     await orders.recover();
     assert.equal((await getDoc(orderRef)).data().payment, 'paid');
+    assert.equal((await store.get('checkout_events/' + eventKey)).data.outcome,'verified_paid');
     const event = doc(collection(adminDb, 'checkout_audit'));
     const batch = writeBatch(adminDb);
     batch.update(orderRef, { staffEvent: event.id, fulfillment:'processing' });
@@ -1011,12 +1039,34 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     const maximum = { ...purchase, lines: extraIds.map((productId) => ({ ...purchase.lines[0], productId })) };
     const maximumQuote = await orders.quote(maximum);
     const maxToken = guestKey();
+    store.commit = async (writes) => {
+      if (writes.some(({path}) => path.startsWith('products/'))) {
+        const invalid = structuredClone(writes);
+        invalid.find(({path}) => path.startsWith('products/')).data.sizes[0].stock = 42;
+        await assert.rejects(realCommit(invalid));
+        await assert.rejects(realCommit(writes.filter(({path}) => path !== 'products/' + extraIds[1])));
+      }
+      await realCommit(writes);
+    };
     const maximumOrder = await orders.create({ ...maximum, version: maximumQuote.version }, maxToken, 'rules-check-max');
     assert.equal(maximumOrder.payment, 'pending');
     now += 900_000;
     await orders.recover();
-    assert.equal((await orders.guest(maxToken, 'status')).payment, 'expired');
+    assert.equal((await orders.guest(maxToken, 'status')).payment, 'pending');
     for (const productId of extraIds) assert.equal((await store.get('products/' + productId)).data.sizes[0].stock, 1);
+    provider.result(maximumOrder.reference,{status:'success'});
+    await orders.acceptEvent({event:'charge.success',data:{reference:maximumOrder.reference,domain:'test'}});
+    await orders.recover();
+    assert.equal((await orders.guest(maxToken,'status')).payment,'review');
+    const lateKey = await hash('charge.success:' + maximumOrder.reference);
+    assert.equal((await store.get('checkout_events/' + lateKey)).data.outcome,'verified_late');
+    for (const productId of extraIds) assert.equal((await store.get('products/' + productId)).data.sizes[0].stock, 1);
+    const revoke = writeBatch(adminDb);
+    const revokeEvent = doc(collection(adminDb,'checkout_audit'));
+    revoke.set(revokeEvent,{order:id,actor:'checkout-reviewer',action:'revoke-session',at:serverTimestamp()});
+    revoke.update(orderRef,{staffEvent:revokeEvent.id,revoked:true});
+    await revoke.commit();
+    await assert.rejects(orders.guest(token,'status'),{status:404});
     await fixture('administrators/checkout-reviewer', { role: { booleanValue: false } });
     await denied(getDoc(orderRef));
     await denied(updateDoc(orderRef, { refundReview: true }));
