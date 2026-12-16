@@ -9,3 +9,5 @@ tsconfig.tsbuildinfo
 
 .dev.vars
 .dev.vars.*
+
+dist-staging/

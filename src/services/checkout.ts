@@ -1,15 +1,5 @@
-const configured = import.meta.env.VITE_CHECKOUT_WORKER_URL?.trim();
-export const checkoutUrl = (() => {
-  if (!configured) return null;
-  try {
-    const url = new URL(configured);
-    if (url.href !== url.origin + '/' || url.username || url.password) return null;
-    if (url.protocol === 'https:' || import.meta.env.VITE_FIREBASE_USE_EMULATORS === 'true' && url.hostname === '127.0.0.1' && url.protocol === 'http:') {
-      return url.origin;
-    }
-  } catch { /* Invalid configuration keeps checkout disabled. */ }
-  return null;
-})();
+import { connections } from '../lib/connections';
+export const checkoutUrl = connections.checkout;
 
 export interface CheckoutLine {
   productId: string;

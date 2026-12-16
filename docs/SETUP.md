@@ -1,43 +1,20 @@
 # Klick Executive Collection — Setup
 
-The storefront supports Demo Mode and live Firestore reads. Firebase Phase 1 adds administrator sign-in, a starter content importer and Firestore rules for manual review.
+Start with the [Phase 5 environment boundaries and browser-only checklist](STAGING.md). This branch permits offline demo and loopback emulators. All hosted connections are locked. Historical service setup below is a reference for separately approved work only.
 
 ## Run locally
 ```bash
 npm install
-cp .env.example .env     # then fill in values as you create each account below
+cp .env.example .env.local  # optional, only if .env.local does not exist
 npm run dev              # http://localhost:5173
 npm run build            # production build → dist/
 ```
 
-## Accounts you need (all have a free tier)
-| Service | Used for | Plan |
-|---|---|---|
-| Firebase (Auth, Firestore, Hosting) | database, admin login, hosting | **Spark (free)** |
-| Cloudinary | all images (upload + delivery) | Free |
-| Paystack | Mobile Money / Visa / Mastercard | No monthly fee (per-transaction fees apply) |
-| Cloudflare Workers | payment verification + webhook (server-side) | Free |
+## Firebase
 
-### 1. Firebase
+Use the synthetic values in [.env.example](../.env.example) for local development. Do not reuse existing production settings or credentials. The future staging build requires a separate reviewed origin and project approval. Only the four Firebase Web fields documented in [STAGING.md](STAGING.md) are supported. Leave Storage, Analytics, sender ID and unrelated public values unset. Administrator sign-in is at `/admin/login` on the approved origin.
 
-#### Configure the Codex Cloud checkout
-
-1. Open Firebase Console and select **klick-executive-collection**. In **Project settings → General → Your apps**, select the existing Web app or register one. Open **SDK setup and configuration → Config**.
-2. In the Codex Cloud terminal, open this repository and run `cp -n .env.example .env.local`. Edit `.env.local` in the Cloud workspace. Vite also accepts the same names as process environment variables if they are supplied through the Cloud environment settings. Use session settings for the current machine and the reusable environment configuration only if future checkouts need the same variables.
-3. Copy the fields into the matching variables.
-
-   | Variable | Firebase Web SDK field | Phase 1 |
-   | --- | --- | --- |
-   | `VITE_FIREBASE_API_KEY` | `apiKey` | Required |
-   | `VITE_FIREBASE_AUTH_DOMAIN` | `authDomain` | Required |
-   | `VITE_FIREBASE_PROJECT_ID` | `projectId` | Required. Use `klick-executive-collection` for that project. |
-   | `VITE_FIREBASE_APP_ID` | `appId` | Required |
-   | `VITE_FIREBASE_STORAGE_BUCKET` | `storageBucket` | Optional |
-   | `VITE_FIREBASE_MESSAGING_SENDER_ID` | `messagingSenderId` | Optional |
-
-4. Keep `.env.local` out of version control. All `VITE_` variables are included in client builds, so keep admin passwords, service-account credentials and provider secrets outside them. Firebase Storage is unnecessary for Phase 1.
-5. In **Authentication → Sign-in method**, confirm **Email/Password** is enabled. Under **Users**, look up the existing administrator’s UID. In Firestore, verify `administrators/<UID>` has a field named `role` of type Boolean with value `true`. Manage role documents with a privileged Firebase Console account.
-6. For a restricted Codex Cloud browser, check that the environment allows `firestore.googleapis.com`, `identitytoolkit.googleapis.com`, `securetoken.googleapis.com` and the SDK’s Auth domain. Add the private preview hostname under **Authentication → Settings → Authorized domains** if your verification flow requires it. Restart Vite after configuring variables. Run `npm run dev -- --host 0.0.0.0` when using a configured private Cloud preview. For a local browser, `npm run dev` starts the app at [http://localhost:5173](http://localhost:5173). The sign-in route is [http://localhost:5173/admin/login](http://localhost:5173/admin/login), or `/admin/login` on the private preview origin.
+The following provider and data procedures require separate approval. Do not perform them as part of Milestone 1.
 
 #### Review and publish rules manually
 
@@ -59,9 +36,11 @@ npm run build            # production build → dist/
 2. On `/admin`, select **Review proposed import**. Expand the proposed paths and verify the target project. A clean project has 119 candidate documents across settings, categories, homepage sections, media, products and information pages.
 3. Select **Create missing content**. A single Firestore transaction rechecks all paths and creates only missing documents. Existing records are kept even if someone creates them between review and import. A repeat run should report zero new documents.
 4. Open the homepage and check section order, navigation, images and brand styling. The initializer publishes the homepage structure, categories, the existing About introduction and labelled editorial and category placeholder artwork. It stores demo products, their images, FAQs and policy pages as drafts. Before customer access, review the imported announcement copy and delivery threshold. Set the real contact details, replace placeholder artwork and sample stock and prices, and publish your reviewed information pages and merchandise.
-5. An empty live homepage shows a labelled starter preview using existing homepage components. A failed read shows a retry message instead of an empty catalogue. Only a confirmed products snapshot can cause the app to remove cart items for products that are no longer published.
+5. An empty live homepage shows a labelled starter preview using existing homepage components. A failed read shows a retry message instead of an empty catalogue. Saved cart selections are preserved and unavailable items are flagged.
 
 #### Newsletter service and Spark limits
+
+Future reference only. Both newsletter client settings and the deployed service entry points are locked in this branch. Before any later deployment, check for existing pending jobs and require a separate approval for the service and its isolated queue.
 
 1. In a Cloudflare Workers Free account, create a Turnstile widget for the exact storefront hostname. Use the site key in `VITE_TURNSTILE_SITE_KEY`. Keep the secret in the Worker. The browser uses the `newsletter` challenge action.
 2. Use the Worker definition in [newsletter/wrangler.toml](../newsletter/wrangler.toml). It binds one SQLite-backed Durable Object for intake and delivery. Set `STOREFRONT_ORIGIN` to the exact storefront origin, including scheme and any preview port, with no trailing slash. Use a separate Worker configuration for staging. Set `FIREBASE_PROJECT_ID` and `FIREBASE_API_KEY` to the target project's web config.
@@ -83,19 +62,15 @@ npm run build
 firebase emulators:exec --project demo-klick-phase1-rules --only firestore "npm run test:firebase"
 ```
 
-The rules suite clears and seeds only the fixed `demo-klick-phase1-rules` namespace on loopback port 8181. For a separate browser test, run `firebase emulators:start --project demo-klick-phase1 --only firestore,auth`. Supply a development-only configuration with `VITE_FIREBASE_USE_EMULATORS=true`, `VITE_FIREBASE_PROJECT_ID=demo-klick-phase1`, `VITE_FIREBASE_AUTH_DOMAIN=demo-klick-phase1.firebaseapp.com` and arbitrary nonempty local values for `VITE_FIREBASE_API_KEY` and `VITE_FIREBASE_APP_ID`. Use ports 8181 for Firestore and 9199 for Auth. Create an Auth test user and its Boolean role document with a privileged emulator setup script or temporarily enable the Emulator UI in your local config. The emulator flag is rejected in production builds and for project IDs outside the `demo-` namespace.
+The rules suite clears and seeds only the fixed `demo-klick-phase1-rules` namespace on loopback port 8181. For a separate browser test, run `firebase emulators:start --project demo-klick-phase1 --only firestore,auth`. Supply a development-only configuration with `VITE_FIREBASE_USE_EMULATORS=true`, `VITE_FIREBASE_PROJECT_ID=demo-klick-phase1`, `VITE_FIREBASE_AUTH_DOMAIN=demo-klick-phase1.firebaseapp.com` and the synthetic values `VITE_FIREBASE_API_KEY=demo-key` and `VITE_FIREBASE_APP_ID=demo-app` with `VITE_KLICK_ENV=emulator`. Use ports 8181 for Firestore and 9199 for Auth. Create an Auth test user and its Boolean role document with a privileged emulator setup script or temporarily enable the Emulator UI in your local config. The emulator flag is rejected in production builds and for project IDs outside the `demo-` namespace.
 
 ### 2. Cloudinary
 
 The Media Library uses a dedicated signing Worker and authenticated draft assets. Follow the [Cloudinary media staging guide](MEDIA.md) before enabling uploads. Cloudinary credentials belong only in Worker secrets. Existing media URLs continue to work during the staging review.
 
 ### 3. Paystack
-1. Create a Paystack account (Ghana). Use **test keys** first.
-2. Put the **public** key (`pk_…`) in `VITE_PAYSTACK_PUBLIC_KEY`.
-3. The **secret** key (`sk_…`) must never be placed in this project or any `VITE_` variable — anything prefixed `VITE_` is shipped to every visitor's browser. It goes only into the Cloudflare Worker's encrypted secrets (set up in Phase 5).
 
-## Why a Cloudflare Worker for payments
-Paying safely requires server-side code (verify the transaction with Paystack, receive the payment webhook, mark the order *Paid*). Firebase's server-side option (Cloud Functions) requires the paid **Blaze** plan. A Cloudflare Worker does the same job on a free plan, so the project stays at zero fixed cost. The storefront never marks an order paid by itself — only the Worker can, after Paystack confirms.
+Checkout uses a dedicated test-only Worker. No browser Paystack key is required. Leave the Worker URL unset outside the local synthetic fixture. Production billing, merchant contract verification and separate verifier execution require further review. See [CHECKOUT.md](CHECKOUT.md).
 
 ## Project layout
 ```

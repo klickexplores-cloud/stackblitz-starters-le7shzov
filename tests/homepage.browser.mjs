@@ -73,6 +73,7 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
   }));
   Object.assign(process.env, {
     NODE_ENV: 'development',
+    VITE_KLICK_ENV: 'emulator',
     VITE_FIREBASE_USE_EMULATORS: 'true',
     VITE_FIREBASE_PROJECT_ID: project,
     VITE_FIREBASE_AUTH_DOMAIN: project + '.firebaseapp.com',

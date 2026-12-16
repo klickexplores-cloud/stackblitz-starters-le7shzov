@@ -1,3 +1,4 @@
+import { serviceApproved } from '../config/service-isolation.mjs';
 import { CloudinaryImages, formats, maxBytes } from './cloudinary.mjs';
 import { MediaError, MediaFirestore } from './firebase.mjs';
 import { privateDeliveryVerified } from './private-proof.mjs';
@@ -112,4 +113,10 @@ export function createMediaHandler({ database, provider, now, privateVerified = 
   };
 }
 
-export default { fetch: createMediaHandler() };
+const handleMedia = createMediaHandler();
+export default {
+  fetch(request, env) {
+    if (!serviceApproved('media', env)) return new Response(null, {status:503});
+    return handleMedia(request, env);
+  },
+};
