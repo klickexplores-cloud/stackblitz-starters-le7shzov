@@ -634,7 +634,296 @@ service cloud.firestore {
         || exists(path) || getAfter(path).data == resource.data;
     }
 
+    function isCheckoutWriter() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/checkout_operators/$(request.auth.uid)).data.enabled == true;
+    }
+
+    function isCheckoutVerifier() {
+      return request.auth != null
+        && get(/databases/$(database)/documents/checkout_verifiers/$(request.auth.uid)).data.enabled == true
+        && !exists(/databases/$(database)/documents/checkout_operators/$(request.auth.uid));
+    }
+
+    match /checkout_permits/{permit} {
+      allow create: if isCheckoutVerifier() && request.resource.data.phase in ['held','released']
+        && request.resource.data.until <= request.time.toMillis() + 60000;
+    }
+
+    function plannedStock(id, order) {
+      let plan = get(/databases/$(database)/documents/checkout_permits/$(order.permit)).data.stock[id];
+      let path = /databases/$(database)/documents/products/$(id);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      return before.sizes == plan.before.sizes && before.get('variantStock', []) == plan.before.variantStock
+        && after.sizes == plan.after.sizes && after.get('variantStock', []) == plan.after.variantStock
+        && plan.before != plan.after;
+    }
+
+    function validPermit(id, order) {
+      let plan = get(/databases/$(database)/documents/checkout_permits/$(order.permit)).data;
+      return plan.orderId == id && plan.phase == order.hold && plan.reference == order.reference
+        && plan.createdAt == order.createdAt && plan.quote == order.quote && plan.productIds == order.productIds && plan.until > request.time.toMillis();
+    }
+
+    function matchingLock(product, id, phase) {
+      let lock = getAfter(/databases/$(database)/documents/checkout_stock/$(product)).data;
+      return lock.orderId == id && lock.phase == phase;
+    }
+
+    function allLocks(id, order) {
+      let ids = order.productIds;
+      return matchingLock(ids[0], id, order.hold)
+        && (ids.size() < 2 || matchingLock(ids[1], id, order.hold))
+        && (ids.size() < 3 || matchingLock(ids[2], id, order.hold));
+    }
+
+    function checkoutInventoryUnlocked(id) {
+      let path = /databases/$(database)/documents/checkout_stock/$(id);
+      return !exists(path) || get(path).data.count == 0;
+    }
+
+    function checkoutStockEdit(id) {
+      let path = /databases/$(database)/documents/checkout_stock/$(id);
+      let before = exists(path) ? get(path).data.count : 0;
+      let after = getAfter(path).data;
+      let orderPath = /databases/$(database)/documents/checkout_orders/$(after.orderId);
+      let order = getAfter(orderPath).data;
+      return id in order.productIds && (
+          (after.count == before + 1 && !exists(orderPath) && order.hold == 'held' && resource.data.status == 'published')
+          || (after.count == before - 1 && get(orderPath).data.hold == 'held' && order.hold == 'released'))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sizes', 'variantStock'])
+        && validProductSizeList(request.resource.data.sizes)
+        && validProductVariantList(request.resource.data.get('variantStock', []));
+    }
+
+    function validOrderCreate(id, value) {
+      return id.matches('^[a-f0-9]{64}$') && value.keys().hasOnly(['fingerprint', 'reference', 'quote',
+          'productIds', 'contact', 'payment', 'hold', 'fulfillment', 'authorization', 'cancelRequested',
+          'createdAt', 'expiresAt', 'nextAt', 'holdUntil', 'initialization', 'permit', 'failures', 'faultAt', 'guestUntil', 'exceptionAt', 'lastAttempt'])
+        && value.lastAttempt == 0 && value.exceptionAt == 9007199254740991
+        && value.holdUntil == value.expiresAt && value.expiresAt == value.createdAt + 900000
+        && value.guestUntil == value.createdAt + 86400000 && value.initialization == 'attempting'
+        && validPermit(id,value) && allLocks(id,value)
+        && value.reference.matches('^klick-[a-f0-9]{32}$')
+        && getAfter(/databases/$(database)/documents/checkout_refs/$(value.reference)).data.orderId == id
+        && value.quote.currency == 'GHS' && value.quote.total is int && value.quote.total > 0 && value.quote.total <= 5000000
+        && value.quote.lines is list && value.quote.lines.size() in [1,2,3,4,5,6,7,8,9,10]
+        && value.productIds is list && value.productIds.size() in [1,2,3]
+        && value.hold == 'held' && value.payment == 'pending' && value.fulfillment == 'unfulfilled'
+        && value.authorization == null && value.cancelRequested == false;
+    }
+
+    function validStaffOrderUpdate(id) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let event = getAfter(/databases/$(database)/documents/checkout_audit/$(after.staffEvent)).data;
+      let changed = after.diff(before).affectedKeys();
+      return after.staffEvent != before.get('staffEvent', '')
+        && !exists(/databases/$(database)/documents/checkout_audit/$(after.staffEvent))
+        && event.actor == request.auth.uid && event.order == id && event.at == request.time
+        && (
+          (event.action == after.fulfillment && before.payment == 'paid' && before.hold == 'sold'
+            && changed.hasOnly(['staffEvent','fulfillment'])
+            && ((before.fulfillment == 'unfulfilled' && after.fulfillment == 'processing')
+              || (before.fulfillment == 'processing' && after.fulfillment == 'dispatched')
+              || (before.fulfillment == 'dispatched' && after.fulfillment == 'delivered')))
+          || (event.action == 'revoke-session' && changed.hasOnly(['staffEvent','revoked'])
+            && !before.get('revoked',false) && after.revoked == true)
+          || (event.action == 'cancel-requested' && changed.hasOnly(['staffEvent','cancelRequested','authorization'])
+            && before.payment == 'pending' && before.hold == 'held'
+            && !before.cancelRequested && after.cancelRequested == true && after.authorization == null)
+          || (event.action == 'refund-review' && changed.hasOnly(['staffEvent','refundReview'])
+            && before.payment in ['paid','review'] && !before.get('refundReview',false) && after.refundReview == true)
+          || (event.action == 'resolve-exception' && changed.hasOnly(['staffEvent','exceptionResolved','exceptionAt'])
+            && before.hold == 'released' && before.exceptionAt < 9007199254740991
+            && !before.get('exceptionResolved',false) && after.exceptionResolved == true && after.exceptionAt == 9007199254740991)
+          || (event.action == 'close-refund-review' && changed.hasOnly(['staffEvent','refundReview'])
+            && before.refundReview == true && after.refundReview == false)
+        );
+    }
+
+    function checkoutPaymentClaim(id, value) {
+      let claim = getAfter(/databases/$(database)/documents/checkout_paid/$(string(value.get('providerId', 0)))).data;
+      return request.time.toMillis() < value.expiresAt && value.paidAt >= value.createdAt && value.paidAt < value.expiresAt
+        && claim.paidAt == value.paidAt && claim.amount == value.quote.total && claim.currency == 'GHS' && claim.domain == 'test'
+        && value.providerId is int && value.providerId > 0 && claim.orderId == id && claim.reference == value.reference;
+    }
+
+    function verifiedReview(id) {
+      let value = request.resource.data;
+      let claim = get(/databases/$(database)/documents/checkout_paid/$(string(value.providerId))).data;
+      return value.payment == 'review' && value.hold == 'released' && value.exception == 'late-or-cancelled-payment'
+        && claim.orderId == id && claim.reference == value.reference && claim.paidAt == value.paidAt;
+    }
+
+    // Only operational telemetry can change on an unresolved review retry.
+    function reviewAttempt(before, after) {
+      return after.diff(before).affectedKeys().hasOnly(['lastAttempt','failures','faultAt'])
+        && after.lastAttempt is int && after.lastAttempt >= before.lastAttempt
+        && after.failures is int && after.faultAt is int
+        && ((after.failures == 0 && after.faultAt == 9007199254740991)
+          || (after.failures == before.failures + 1
+            && after.faultAt in [before.faultAt,after.lastAttempt,9007199254740991]));
+    }
+
+    match /checkout_orders/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create: if isCheckoutWriter() && validOrderCreate(id, request.resource.data);
+      allow update: if (isCheckoutWriter()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['payment', 'hold', 'authorization',
+          'cancelRequested', 'nextAt', 'exception', 'paidAt', 'method', 'providerId', 'permit',
+          'holdUntil', 'failures', 'faultAt', 'initialization','exceptionAt','exceptionResolved','lastAttempt'])
+        && (!resource.data.cancelRequested || request.resource.data.cancelRequested)
+        && (!request.resource.data.cancelRequested || request.resource.data.payment != 'paid')
+        && (request.resource.data.hold == 'held' || request.resource.data.authorization == null)
+        && (request.resource.data.initialization == resource.data.initialization
+          || (resource.data.initialization == 'attempting' && request.resource.data.initialization in ['ready','uncertain']))
+        && (resource.data.hold == request.resource.data.hold
+          ? (resource.data.permit == request.resource.data.permit && resource.data.holdUntil == request.resource.data.holdUntil)
+          : (allLocks(id, request.resource.data) && request.resource.data.holdUntil == 9007199254740991
+            && (request.resource.data.hold == 'sold' || validPermit(id,request.resource.data))))
+        && request.resource.data.payment in ['pending', 'paid', 'review', 'failed', 'expired', 'cancelled']
+        && request.resource.data.hold in ['held', 'sold', 'released']
+        && (resource.data.hold == 'held' || request.resource.data.hold == resource.data.hold)
+        && resource.data.payment != 'paid'
+        && (resource.data.payment != 'review' || (resource.data.exception != 'late-or-cancelled-payment'
+          && (reviewAttempt(resource.data,request.resource.data) || verifiedReview(id))))
+        && (request.resource.data.get('exception','') != 'late-or-cancelled-payment' || verifiedReview(id))
+        && (request.resource.data.payment != 'paid'
+          || (resource.data.hold == 'held' && request.resource.data.hold == 'sold'
+            && !resource.data.cancelRequested && checkoutPaymentClaim(id, request.resource.data)))
+        && (request.resource.data.hold != 'sold' || request.resource.data.payment == 'paid')
+        && (request.resource.data.hold != 'held' || request.resource.data.payment == 'pending'))
+        || (isAdministrator() && validStaffOrderUpdate(id));
+    }
+
+    match /checkout_stock/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['count', 'orderId', 'phase'])
+        && request.resource.data.count is int && request.resource.data.count >= 0 && request.resource.data.count <= 999999
+        && validCheckoutStockTransition(id);
+    }
+
+    function validCheckoutStockTransition(id) {
+      let before = resource == null ? 0 : resource.data.count;
+      let next = request.resource.data;
+      let path = /databases/$(database)/documents/checkout_orders/$(next.orderId);
+      let order = getAfter(path).data;
+      return id in order.productIds && next.phase == order.hold
+        && (order.hold == 'sold' || plannedStock(id, order)) && (
+        (next.count == before + 1 && !exists(path) && order.hold == 'held')
+        || (next.count == before - 1 && get(path).data.hold == 'held' && order.hold in ['sold', 'released']));
+    }
+
+    match /checkout_refs/{ref} {
+      allow get: if isCheckoutWriter();
+      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId'])
+        && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.orderId)).data.reference == ref;
+    }
+
+    match /checkout_paid/{id} {
+      allow get: if isCheckoutWriter();
+      allow create: if isCheckoutVerifier() && validCheckoutPaymentClaim(id);
+    }
+
+    function validCheckoutPaymentClaim(id) {
+      let claim = request.resource.data;
+      let order = get(/databases/$(database)/documents/checkout_orders/$(claim.orderId)).data;
+      return id.matches('^[1-9][0-9]{0,15}$')
+        && claim.keys().hasOnly(['orderId','reference','amount','currency','domain','paidAt'])
+        && claim.domain == 'test' && claim.currency == 'GHS' && claim.paidAt is int
+        && order.reference == claim.reference && claim.amount == order.quote.total;
+    }
+
+    match /checkout_events/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId','attempts','receivedAt','nextAt','watchAt'])
+        && request.resource.data.watchAt == request.resource.data.receivedAt
+        && request.resource.data.attempts == 0 && request.resource.data.nextAt == request.resource.data.receivedAt;
+      allow update: if isCheckoutWriter() && resource.data.nextAt != 9007199254740991
+        && request.resource.data.orderId == resource.data.orderId
+        && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts','nextAt','watchAt'])
+          && request.resource.data.watchAt in [resource.data.receivedAt,request.resource.data.nextAt]
+          && request.resource.data.attempts == resource.data.attempts + 1
+          && request.resource.data.nextAt <= request.time.toMillis() + 3660000)
+          || validEventResolution(request.resource.data));
+    }
+
+    function validEventResolution(value) {
+      let order = get(/databases/$(database)/documents/checkout_orders/$(value.orderId)).data;
+      return value.nextAt == 9007199254740991 && (
+        (value.processedAt is int && ((value.outcome == 'verified_paid' && order.payment == 'paid')
+          || (value.outcome == 'verified_late' && order.payment == 'review' && order.exception == 'late-or-cancelled-payment'
+            && get(/databases/$(database)/documents/checkout_paid/$(string(order.providerId))).data.orderId == value.orderId))));
+    }
+
+    match /checkout_health/current {
+      allow get: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isCheckoutWriter() && request.resource.data.healthy is bool
+        && request.resource.data.at is int;
+    }
+
+    match /checkout_limits/{id} {
+      allow get, create, update: if isCheckoutWriter();
+    }
+
+    function validWorkerAudit(event) {
+      let path = /databases/$(database)/documents/checkout_orders/$(event.order);
+      let next = getAfter(path).data;
+      let action = event.action;
+      return (action == 'reserved' && !exists(path) && next.hold == 'held')
+        || (exists(path) && next != get(path).data && workerAction(action,get(path).data,next));
+    }
+
+    function workerAction(action, prior, next) {
+      return (action == 'payment-verified' && prior.hold == 'held' && next.payment == 'paid')
+        || (action == 'payment-failed' && prior.payment == 'pending' && next.payment in ['failed','cancelled'])
+        || (action == 'cancel-requested' && !prior.cancelRequested && next.cancelRequested)
+        || (action in ['initialization-ready','initialization-uncertain'] && prior.initialization == 'attempting'
+          && action == 'initialization-' + next.initialization)
+        || (action in ['hold-expired-verification-pending','initialization-escalated-stock-released']
+          && prior.hold == 'held' && next.hold == 'released' && next.payment == 'pending'
+          && ((action == 'initialization-escalated-stock-released') == (next.initialization != 'ready')))
+        || (action == 'manual-verification-required' && next.exception == 'verification-outstanding' && next.nextAt == 9007199254740991)
+        || (action in ['verification-mismatch','payment-already-claimed','late-or-cancelled-payment','success-event-conflicts-with-verification']
+          && next.payment == 'review' && next.exception == action && prior.get('exception','') != action);
+    }
+
+    match /checkout_audit/{id} {
+      allow read: if isAdministrator();
+      allow create: if request.resource.data.keys().hasOnly(['order','action','at','actor','note']) && (
+        (isCheckoutWriter() && request.resource.data.actor == '' && request.resource.data.at == request.time
+          && !('note' in request.resource.data) && validWorkerAudit(request.resource.data))
+        || (isAdministrator()
+          && ((request.resource.data.action in ['resolve-exception','close-refund-review'])
+            ? (request.resource.data.note is string && request.resource.data.note.size() >= 5 && request.resource.data.note.size() <= 300)
+            : !('note' in request.resource.data))
+          && request.resource.data.actor == request.auth.uid && request.resource.data.at == request.time
+          && request.resource.data.action in ['processing', 'dispatched', 'delivered', 'refund-review', 'cancel-requested', 'revoke-session','resolve-exception','close-refund-review']
+          && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.order)).data.staffEvent == id));
+    }
+
+    match /checkout_config/zones {
+      allow get: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isAdministrator() && request.resource.data.keys().hasOnly(['updated'])
+        && request.resource.data.updated == request.time;
+    }
+
+    match /checkout_zones/{id} {
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create, update: if isAdministrator() && id.matches('^[a-z0-9-]{1,48}$')
+        && getAfter(/databases/$(database)/documents/checkout_config/zones).data.updated == request.time
+        && request.resource.data.keys().hasOnly(['label', 'cities', 'fee', 'freeAbove', 'enabled'])
+        && homeText(request.resource.data.label, 70) && request.resource.data.label.size() > 0
+        && request.resource.data.cities is list && request.resource.data.cities.size() >= 1 && request.resource.data.cities.size() <= 12
+        && request.resource.data.fee is int && request.resource.data.fee >= 0 && request.resource.data.fee <= 5000000
+        && request.resource.data.freeAbove is int && request.resource.data.freeAbove >= 0 && request.resource.data.freeAbove <= 5000000
+        && request.resource.data.enabled is bool;
+    }
+
     match /products/{productId} {
+      allow read: if isCheckoutWriter();
       allow create: if isAdministrator() && (
         (request.resource.data.status == 'draft' && (request.resource.data.get('slug', '') == ''
           || validNewProductSlug(request.resource.data.slug)))
@@ -643,8 +932,10 @@ service cloud.firestore {
       allow update: if isAdministrator() && (
         (request.resource.data.status in ['draft', 'archived']
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
-        || (validProductPublication(productId, resource.data) && hasProductArchive(productId))
-      );
+        || (validProductPublication(productId, resource.data) && hasProductArchive(productId)
+          && (checkoutInventoryUnlocked(productId) || (sameStock(resource.data, request.resource.data)
+            && resource.data.get('colours', []) == request.resource.data.get('colours', []))))
+      ) || (isCheckoutWriter() && checkoutStockEdit(productId));
 
       match /stock_adjustments/{revision} {
         allow read: if isAdministrator();

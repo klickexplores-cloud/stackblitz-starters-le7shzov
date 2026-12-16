@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { createMockUserToken } from '@firebase/util';
+import { Orders } from '../checkout-worker/orders.mjs';
+import { hash } from '../checkout-worker/catalogue.mjs';
+import { checkoutEmulator, FakePaystack, guestKey, purchase, stockProduct, deliveryZone } from './checkout-fake.mjs';
 import { MediaLibrary } from '../media-worker/library.mjs';
 import { FakeCloudinary, png, stagingStore } from './media-fake.mjs';
 import { SubscriberWriter } from '../newsletter/firebase.mjs';
@@ -953,6 +956,312 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     await assert.rejects(library.allocate(actor, { name: 'After revocation', alt: '', folder: '', bytes: png.length, mime: 'image/png' }).then(async (next) =>
       library.accept(actor, token, next.grant, new Request('http://127.0.0.1/upload', { method: 'PUT', body: png, headers: { 'Content-Type': 'image/png' } }))), /revoked/);
     assert.equal(provider.assets.size, 2);
+  });
+
+  await t.test('checkout writer atomically reserves inventory and customer or revoked admin cannot read orders', async () => {
+    const writerId = 'checkout-worker';
+    await fixture('checkout_operators/' + writerId, { enabled: { booleanValue: true } });
+    const adminDb = client('checkout-reviewer');
+    await fixture('administrators/checkout-reviewer', { role: { booleanValue: true } });
+    const store = checkoutEmulator({ FIREBASE_PROJECT_ID: projectId, FIREBASE_API_KEY: 'demo-key' });
+    store.session = { token: createMockUserToken({ sub: writerId }, projectId), expiry: Date.now() + 60_000 };
+    const provider = new FakePaystack();
+    let now = Date.now();
+    const orders = new Orders(store, provider, () => now);
+    await fixture('checkout_verifiers/verifier', { enabled: { booleanValue: true } });
+    store.verifier.session = { token: createMockUserToken({ sub: 'verifier' }, projectId), expiry: Date.now() + 60_000 };
+    const zones = writeBatch(adminDb);
+    zones.set(doc(adminDb, 'checkout_config/zones'), { updated:serverTimestamp() });
+    zones.set(doc(adminDb, 'checkout_zones', 'accra'), deliveryZone);
+    await zones.commit();
+    await setDoc(doc(adminDb, 'products', 'checkout-jacket'), { ...stockProduct, status:'draft' });
+    const productRef = doc(adminDb, 'products', 'checkout-jacket');
+    const productFixture = {
+      status: { stringValue: 'published' }, name: { stringValue: stockProduct.name }, price: { integerValue: '120' },
+      createdAt: { timestampValue: '2024-01-01T00:00:00Z' },
+      salePrice: { doubleValue: 100.25 }, slug: { stringValue: stockProduct.slug },
+      imageIds: { arrayValue: { values: [{ stringValue: 'browser-front' }] } },
+      sizes: { arrayValue: { values: [{ mapValue: { fields: { label: { stringValue:'M' }, stock: { integerValue:'1' } } } }] } },
+      colours: { arrayValue: { values: [{ mapValue: { fields: { name: { stringValue:'Black' }, hex: { stringValue:'#000000' } } } }] } },
+    };
+    await fixture('products/checkout-jacket', productFixture);
+    const quote = await orders.quote(purchase);
+    const token = guestKey();
+    const reserved = await orders.create({ ...purchase, version: quote.version }, token, 'rules-check');
+    const id = await hash(token);
+    const orderRef = doc(adminDb, 'checkout_orders', id);
+    const reservedProduct = (await getDoc(productRef)).data();
+    assert.equal(reservedProduct.sizes[0].stock, 0);
+    assert.equal(reservedProduct.createdAt.toDate().toISOString(), '2024-01-01T00:00:00.000Z');
+    assert.equal((await getDoc(orderRef)).data().hold, 'held');
+    await denied(getDoc(doc(guest, 'checkout_orders', id)));
+    await denied(getDoc(doc(customer, 'checkout_orders', id)));
+    await denied(getDoc(doc(customer, 'checkout_refs', reserved.reference)));
+    await denied(updateDoc(doc(customer, 'products', 'checkout-jacket'), { sizes: [{label:'M',stock:3}] }));
+    await denied(updateDoc(doc(client(writerId), 'products', 'checkout-jacket'), { name: 'Checkout writer cannot change catalogue descriptions' }));
+    await denied(updateDoc(orderRef, { payment: 'paid' }));
+    await denied(setDoc(doc(customer, 'checkout_operators', 'customer'), { enabled: true }));
+    const writerDb = client(writerId);
+    const writerOrder = doc(writerDb, 'checkout_orders', id);
+    await denied(setDoc(doc(writerDb, 'checkout_paid', '1'), {orderId:id, reference:reserved.reference}));
+    await denied(setDoc(doc(writerDb, 'checkout_permits', 'invalid'), {phase:'held'}));
+    await denied(updateDoc(writerOrder, { payment:'paid', hold:'sold', providerId:1, paidAt:now, holdUntil:Number.MAX_SAFE_INTEGER }));
+    await denied(updateDoc(writerOrder, { hold:'released', holdUntil:Number.MAX_SAFE_INTEGER }));
+    await denied(updateDoc(doc(writerDb, 'checkout_stock','checkout-jacket'), {count:0,phase:'released'}));
+    await denied(setDoc(doc(client('verifier'), 'checkout_paid', '7'), {
+      orderId:id, reference:reserved.reference, currency:'GHS', amount:1, paidAt:now, domain:'test',
+    }));
+    const realCommit = store.commit.bind(store);
+    store.commit = async (writes) => {
+      if (writes.some(({data}) => data?.hold === 'sold')) {
+        await assert.rejects(realCommit(writes.filter(({path}) => !path.startsWith('checkout_stock/'))));
+      }
+      await realCommit(writes);
+    };
+    let ticking = Date.now();
+    await new Orders(store,provider,()=>ticking++).acceptEvent({event:'charge.success',data:{reference:reserved.reference,domain:'test'}});
+    const receipt = (await store.get('checkout_events/' + await hash('charge.success:' + reserved.reference))).data;
+    assert.equal(receipt.nextAt,receipt.receivedAt);
+    const eventKey = await hash('charge.success:' + reserved.reference);
+    await denied(updateDoc(doc(writerDb, 'checkout_events', eventKey), {
+      nextAt:Number.MAX_SAFE_INTEGER, processedAt:now, outcome:'verified_paid',
+    }));
+    provider.result(reserved.reference, {status:'success', channel:'card'});
+    now += 60_000;
+    await orders.recover();
+    assert.equal((await getDoc(orderRef)).data().payment, 'paid');
+    assert.equal((await store.get('checkout_events/' + eventKey)).data.outcome,'verified_paid');
+    const staff = (target,action,changes,actor='checkout-reviewer',note) => {
+      const task = writeBatch(adminDb), event = doc(collection(adminDb,'checkout_audit'));
+      task.update(target,{staffEvent:event.id,...changes});
+      task.set(event,{order:target.id,actor,action,at:serverTimestamp(),...(note?{note}:{})});
+      return task.commit();
+    };
+    await denied(staff(orderRef,'delivered',{fulfillment:'processing'}));
+    await denied(staff(orderRef,'processing',{fulfillment:'processing'},'other'));
+    await denied(staff(orderRef,'processing',{fulfillment:'processing',refundReview:true}));
+    await denied(staff(orderRef,'refund-review',{revoked:true}));
+    await denied(staff(orderRef,'cancel-requested',{cancelRequested:true}));
+    await denied(updateDoc(orderRef,{staffEvent:'missing',fulfillment:'processing'}));
+    const event = doc(collection(adminDb, 'checkout_audit'));
+    const batch = writeBatch(adminDb);
+    batch.update(orderRef, { staffEvent: event.id, fulfillment:'processing' });
+    batch.set(event, { order: id, actor:'checkout-reviewer', action:'processing', at:serverTimestamp() });
+    await batch.commit();
+    assert.equal((await getDoc(orderRef)).data().fulfillment, 'processing');
+    await denied(staff(orderRef,'processing',{fulfillment:'processing'}));
+    await denied(updateDoc(event,{action:'delivered'}));
+    await denied(deleteDoc(event));
+    const extraIds = ['bulk-checkout-one', 'bulk-checkout-two', 'bulk-checkout-three'];
+    await Promise.all(extraIds.map((productId) => fixture('products/' + productId, productFixture)));
+    const maximum = { ...purchase, lines: extraIds.map((productId) => ({ ...purchase.lines[0], productId })) };
+    const maximumQuote = await orders.quote(maximum);
+    const maxToken = guestKey();
+    store.commit = async (writes) => {
+      if (writes.some(({path}) => path.startsWith('products/'))) {
+        const invalid = structuredClone(writes);
+        invalid.find(({path}) => path.startsWith('products/')).data.sizes[0].stock = 42;
+        await assert.rejects(realCommit(invalid));
+        await assert.rejects(realCommit(writes.filter(({path}) => path !== 'products/' + extraIds[1])));
+      }
+      await realCommit(writes);
+    };
+    const maximumOrder = await orders.create({ ...maximum, version: maximumQuote.version }, maxToken, 'rules-check-max');
+    assert.equal(maximumOrder.payment, 'pending');
+    now += 900_000;
+    await orders.recover();
+    assert.equal((await orders.guest(maxToken, 'status')).payment, 'pending');
+    for (const productId of extraIds) assert.equal((await store.get('products/' + productId)).data.sizes[0].stock, 1);
+    provider.result(maximumOrder.reference,{status:'success'});
+    await orders.acceptEvent({event:'charge.success',data:{reference:maximumOrder.reference,domain:'test'}});
+    await orders.recover();
+    assert.equal((await orders.guest(maxToken,'status')).payment,'review');
+    const lateKey = await hash('charge.success:' + maximumOrder.reference);
+    assert.equal((await store.get('checkout_events/' + lateKey)).data.outcome,'verified_late');
+    for (const productId of extraIds) assert.equal((await store.get('products/' + productId)).data.sizes[0].stock, 1);
+    const revoke = writeBatch(adminDb);
+    const revokeEvent = doc(collection(adminDb,'checkout_audit'));
+    revoke.set(revokeEvent,{order:id,actor:'checkout-reviewer',action:'revoke-session',at:serverTimestamp()});
+    revoke.update(orderRef,{staffEvent:revokeEvent.id,revoked:true});
+    await revoke.commit();
+    await assert.rejects(orders.guest(token,'status'),{status:404});
+    const lateRef=doc(adminDb,'checkout_orders',await hash(maxToken));
+    await denied(staff(lateRef,'resolve-exception',{exceptionResolved:true,exceptionAt:Number.MAX_SAFE_INTEGER}));
+    await staff(lateRef,'resolve-exception',{exceptionResolved:true,exceptionAt:Number.MAX_SAFE_INTEGER},undefined,'Checked with merchant');
+    assert.equal((await getDoc(lateRef)).data().payment,'review');
+    await staff(lateRef,'refund-review',{refundReview:true});
+    await staff(lateRef,'close-refund-review',{refundReview:false},undefined,'Reviewed outside checkout');
+    await fixture('administrators/checkout-reviewer', { role: { booleanValue: false } });
+    await denied(staff(orderRef,'dispatched',{fulfillment:'dispatched'}));
+    await denied(getDocs(collection(adminDb,'checkout_events')));
+    await denied(getDoc(orderRef));
+    await denied(updateDoc(orderRef, { refundReview: true }));
+  });
+
+  await t.test('Worker and staff use server timestamps and immutable mixed audit pages have stable ties', async () => {
+    const server = await createServer({ configFile:false, server:{ middlewareMode:true,watch:null,ws:false } });
+    try {
+      const {auditQuery,mergeAudit} = await server.ssrLoadModule('/src/services/orderQueues.ts');
+      const existing = (await getDocs(collection(admin,'checkout_audit'))).docs;
+      assert.ok(existing.some(d=>d.data().actor === ''));
+      assert.ok(existing.some(d=>d.data().actor === 'checkout-reviewer'));
+      assert.ok(existing.every(d=>typeof d.data().at.toMillis === 'function'));
+      const events = Array.from({length:85},(_,i)=>({
+        id:'mixed-'+String(i).padStart(3,'0'), ms:Date.UTC(2026,0,1)+Math.floor(i/30)*86400000,
+      }));
+      for(const [i,{id,ms}] of events.entries()) {
+        await fixture('checkout_audit/'+id,{
+          order:{stringValue:'mixed'}, action:{stringValue:'historical'},
+          at:i%2 ? {timestampValue:new Date(ms).toISOString()} : {integerValue:String(ms)},
+        });
+      }
+      const readPages = async () => {
+        let cursor;
+        const ids = [];
+        do {
+          const [modern,legacy] = await Promise.all(['current','legacy'].map(kind=>
+            getDocs(auditQuery(admin,'mixed',kind,cursor))));
+          assert.ok(modern.size<=26 && legacy.size<=26);
+          const page = mergeAudit(modern.docs,legacy.docs,cursor);
+          ids.push(...page.entries.map(d=>d.id));
+          assert.ok(ids.length<=events.length);
+          cursor = page.next;
+        } while(cursor);
+        return ids;
+      };
+      const expected = events.map(e=>e.id).reverse();
+      assert.deepEqual(await readPages(),expected);
+      assert.deepEqual(await readPages(),expected);
+      await denied(updateDoc(doc(admin,'checkout_audit/mixed-000'),{at:serverTimestamp()}));
+      await denied(getDocs(auditQuery(guest,'mixed','legacy')));
+    } finally { await server.close(); }
+  });
+
+  await t.test('provider retry telemetry preserves review decisions, financial evidence and private notifications',async()=>{
+    const env = {FIREBASE_PROJECT_ID:projectId,FIREBASE_API_KEY:'demo-key'};
+    const owner = checkoutEmulator(env), store = checkoutEmulator(env);
+    owner.session = {token:'owner',expiry:Date.now()+60000};
+    const session = sub => ({token:createMockUserToken({sub},projectId),expiry:Date.now()+60000});
+    store.session = session('checkout-worker');
+    store.verifier.session = session('verifier');
+    await owner.commit([{path:'products/retry-jacket', data:{...stockProduct,slug:'retry-jacket'}}]);
+    const input = {...purchase,lines:[{...purchase.lines[0],productId:'retry-jacket'}]};
+    let now = Date.now();
+    const provider = new FakePaystack(), orders = new Orders(store,provider,()=>now);
+    const token = guestKey(), id = await hash(token);
+    const {reference} = await orders.create({...input,version:(await orders.quote(input)).version},token,'recovery');
+    const get = async () => (await store.get('checkout_orders/'+id)).data;
+    provider.failVerification = true;
+    now+=60000;
+    await orders.reconcile(id);
+    assert.equal((await get()).exception,'verification-retry');
+    provider.failVerification = false;
+    now=(await get()).nextAt;
+    await orders.reconcile(id);
+    assert.equal((await get()).exceptionAt,Number.MAX_SAFE_INTEGER);
+    assert.equal((await get()).payment,'pending');
+    await orders.acceptEvent({event:'charge.success',data:{reference,domain:'test'}});
+    provider.result(reference,{status:'failed'});
+    await orders.recover();
+    const investigation = await get();
+    assert.equal(investigation.payment,'review');
+    const row = await store.get('checkout_orders/'+id);
+    await assert.rejects(store.commit([{path:row.path,previous:row,data:{...row.data,exception:'',lastAttempt:now+1}}]));
+    provider.failVerification = true;
+    now+=120000;
+    const health = await orders.recover();
+    assert.equal(health.verificationFailures,1);
+    assert.equal(health.healthy,false);
+    assert.equal((await get()).exception,investigation.exception);
+    assert.equal((await get()).faultAt,now);
+    provider.failVerification = false;
+    provider.result(reference,{status:'success',id:9001});
+    now+=240000;
+    const recovered = await orders.recover();
+    assert.equal(recovered.verifiedLate,1);
+    assert.equal(recovered.healthy,true);
+    assert.equal((await get()).exception,'late-or-cancelled-payment');
+    assert.equal((await get()).hold,'released');
+    assert.equal((await store.get('products/retry-jacket')).data.sizes[0].stock,1);
+  });
+
+  await t.test('bounded CMS queues find old and multiple exceptions among 230 orders, including refunds and malformed records', async () => {
+    const server = await createServer({ configFile:false, server:{ middlewareMode:true,watch:null,ws:false } });
+    try {
+      const { orderQuery,pageSize } = await server.ssrLoadModule('/src/services/orderQueues.ts');
+      const owner = checkoutEmulator({ FIREBASE_PROJECT_ID:projectId, FIREBASE_API_KEY:'demo-key' });
+      owner.session = {token:'owner',expiry:Date.now()+60000};
+      await owner.commit(Array.from({length:230},(_,i)=>({path:'checkout_orders/cms-'+i,data:{
+        createdAt:Date.now()+i,reference:'sample-'+i,payment:i<3?'review':'failed',fulfillment:'unfulfilled',
+        exceptionAt:i<3?100+i:Number.MAX_SAFE_INTEGER,refundReview:i===0,
+        contact:i===5?{name:['malformed']}:{},quote:i===5?null:{total:1234},
+      }})));
+      const reader = checkoutEmulator({ FIREBASE_PROJECT_ID:projectId, FIREBASE_API_KEY:'demo-key' });
+      reader.session = {token:createMockUserToken({sub:'checkout-worker'},projectId),expiry:Date.now()+60000};
+      const first = await reader.due('checkout_orders',500,2,'exceptionAt',null,true);
+      assert.deepEqual(first.map(row=>row.id),['cms-0','cms-1']);
+      assert.deepEqual(await reader.due('checkout_orders',500,2,'exceptionAt',first.at(-1),true),[{id:'cms-2',at:102}]);
+      const find = (db,view,ref='',payment='',fulfillment='',cursor) => getDocs(orderQuery(db,view,ref,payment,fulfillment,cursor));
+      const recent = await find(admin,'Orders');
+      assert.equal(recent.size,26);
+      assert.ok(!recent.docs.some(d=>d.id==='cms-0'));
+      assert.equal((await find(admin,'Orders','sample-0')).docs[0].id,'cms-0');
+      assert.equal((await find(admin,'Refund review')).docs[0].id,'cms-0');
+      assert.equal((await find(admin,'Payment exceptions')).docs.filter(d=>d.id.startsWith('cms-')).length,3);
+      const ids = new Set();
+      let cursor;
+      do {
+        const list = await find(admin,'Orders','','failed','unfulfilled',cursor);
+        for(const d of list.docs.slice(0,pageSize)) { assert.ok(!ids.has(d.id)); ids.add(d.id); }
+        cursor = list.size>pageSize?list.docs[pageSize-1]:null;
+      } while(cursor);
+      assert.equal(ids.size,227);
+      for(const db of [guest,customer]) for(const view of ['Payment exceptions','Notifications','Refund review','Orders'])
+        await denied(find(db,view));
+    } finally { await server.close(); }
+  });
+
+  for (const legacy of [false,true]) await t.test('Product CMS compatibility with '+(legacy?'exact 71c5bab rules':'reservation-aware rules'), async () => {
+    const {execFileSync} = await import('node:child_process');
+    const rules = legacy ? execFileSync('git',['show','71c5bab3a128ebe45fd8d6c46dfd814699542fe7:firestore.rules'],{encoding:'utf8'})
+      : await readFile('firestore.rules','utf8');
+    const load = async content => {
+      const response = await fetch(`http://${host}:${port}/emulator/v1/projects/${projectId}:securityRules`,{
+        method:'PUT',body:JSON.stringify({rules:{files:[{content}]}}),
+      });
+      assert.ok(response.ok,await response.text());
+    };
+    await load(rules);
+    const server = await createServer({configFile:false,server:{middlewareMode:true,watch:null,ws:false}});
+    try {
+      const {commitProduct,loadProduct} = await server.ssrLoadModule('/src/services/products.ts');
+      const id='versions-'+(legacy?'main':'proposed');
+      const fields = { name:'Compatibility jacket',slug:id,description:'Jacket',categoryId:'product-category',price:90,
+        salePrice:50,imageIds:['product-front'],sizes:[{label:'M',stock:3}],colours:[{name:'Black',hex:'#000000'}],variantStock:[],specs:[] };
+      const apply=async (action,data=fields) => commitProduct(admin,await loadProduct(admin,id),action,data,{actor:'approved',reason:'Inventory check'});
+      if (legacy) await denied(getDoc(doc(admin,'checkout_stock',id)));
+      await apply('save');
+      await apply('publish');
+      await apply('publish',{...fields,price:100});
+      const adjusted={...fields,sizes:[{label:'L',stock:4}],colours:[{name:'Blue',hex:'#0000ff'}]};
+      await apply('publish',adjusted);
+      if (!legacy) {
+        await fixture('checkout_stock/'+id,{count:{integerValue:'1'},orderId:{stringValue:'test'},phase:{stringValue:'held'}});
+        await apply('publish',{...adjusted,price:110});
+        for (const invalid of [{...adjusted,colours:fields.colours},{...adjusted,sizes:fields.sizes}]) {
+          await apply('save',invalid);
+          await denied(apply('publish',invalid));
+        }
+        const live=(await getDoc(doc(admin,'products',id))).data();
+        assert.deepEqual(live.sizes,adjusted.sizes);
+        assert.deepEqual(live.colours,adjusted.colours);
+      }
+      await apply('archive');
+      await denied(loadProduct(customer,id));
+    } finally {
+      await server.close();
+      if(legacy) await load(await readFile('firestore.rules','utf8'));
+    }
   });
 
 });

@@ -14,7 +14,7 @@ const modules = [
   { label: 'Collections and Categories', icon: BadgePercent },
   { label: 'Homepage Builder', icon: LayoutTemplate, path: '/admin/homepage' },
   { label: 'Media Library', icon: Images, path: '/admin/media' },
-  { label: 'Orders', icon: ShoppingBag },
+  { label: 'Orders', icon: ShoppingBag, path: '/admin/orders' },
   { label: 'Customers', icon: Users },
   { label: 'Newsletter Subscribers', icon: Mail },
   { label: 'Website Settings', icon: Settings, path: '/admin/settings' },
