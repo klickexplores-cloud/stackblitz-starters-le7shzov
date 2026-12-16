@@ -6,9 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:staging": "tsc -b && vite build --mode staging --outDir dist-staging",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
-    "test": "node --test tests/starter.test.mjs tests/newsletter.test.mjs tests/info-content.test.mjs tests/product.test.mjs tests/homepage.test.mjs tests/settings.test.mjs tests/media.test.mjs tests/checkout.test.mjs",
+    "test": "node --test tests/environment.test.mjs tests/starter.test.mjs tests/newsletter.test.mjs tests/info-content.test.mjs tests/product.test.mjs tests/homepage.test.mjs tests/settings.test.mjs tests/media.test.mjs tests/checkout.test.mjs",
     "test:firebase": "node --test tests/firestore.test.mjs",
     "test:homepage:browser": "node --test tests/homepage.browser.mjs"
   },

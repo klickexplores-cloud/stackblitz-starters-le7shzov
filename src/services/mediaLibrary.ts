@@ -1,4 +1,5 @@
-import { auth, firebaseRequested } from '../lib/firebase';
+import { connections } from '../lib/connections';
+import { auth } from '../lib/firebase';
 import { normalizeManagedRecord } from '../lib/mediaRecords';
 
 export type CropRatio = 'original' | 'square' | 'portrait' | 'landscape';
@@ -35,16 +36,7 @@ export const defaultFrames: MediaDetails['crop'] = {
   mobile: { ratio: 'original', x: 50, y: 50 },
   desktop: { ratio: 'original', x: 50, y: 50 },
 };
-const root = import.meta.env.VITE_MEDIA_WORKER_URL?.trim();
-const workerUrl = (() => {
-  if (!root) return;
-  try {
-    const url = new URL(root);
-    const local = firebaseRequested && import.meta.env.VITE_FIREBASE_USE_EMULATORS === 'true' && url.hostname === '127.0.0.1';
-    if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))) return;
-    return url.href.replace(/\/$/, '');
-  } catch { return; }
-})();
+const workerUrl = connections.media;
 export const mediaServiceConfigured = !!workerUrl;
 
 async function credentials() {

@@ -28,6 +28,7 @@ class MemoryStorage {
 function setup() {
   const storage = new MemoryStorage();
   const delivery = new NewsletterIntake({ storage }, {});
+  delivery.writer = { create: async () => { throw new Error('No synthetic writer installed'); } };
   const env = {
     STOREFRONT_ORIGIN: origin, TURNSTILE_SECRET: 'fixture', IP_HASH_SECRET: secret,
     INTAKE: {

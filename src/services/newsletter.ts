@@ -1,5 +1,6 @@
-const endpoint = import.meta.env.VITE_NEWSLETTER_URL?.trim();
-export const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY?.trim();
+import { connections } from '../lib/connections';
+const endpoint: string | null = connections.newsletter;
+export const turnstileSiteKey: string | null = connections.turnstile;
 export const newsletterConfigured = Boolean(endpoint && turnstileSiteKey);
 
 const emailPattern = /^[a-z0-9!#$%&'*+=?^_`{|}~-]+([.][a-z0-9!#$%&'*+=?^_`{|}~-]+)*@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*[.][a-z]{2,63}$/;

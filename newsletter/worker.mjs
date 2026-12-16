@@ -1,3 +1,4 @@
+import { serviceApproved } from '../config/service-isolation.mjs';
 import { SubscriberWriter } from './firebase.mjs';
 
 const verifyUrl = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -88,6 +89,7 @@ export async function handleSignup(request, env, fetcher = fetch) {
 
 export default {
   fetch(request, env) {
+    if (!serviceApproved('newsletter', env)) return reply(503);
     return handleSignup(request, env);
   },
 };
@@ -95,10 +97,11 @@ export default {
 export class NewsletterIntake {
   constructor(state, env) {
     this.storage = state.storage;
-    this.writer = new SubscriberWriter(env);
+    this.writer = serviceApproved('newsletter', env) ? new SubscriberWriter(env) : null;
   }
 
   async fetch(request) {
+    if (!this.writer) return reply(503);
     if (request.method !== 'POST') return reply(405);
     const { email, bucket } = await request.json();
     const now = Date.now();
@@ -127,6 +130,7 @@ export class NewsletterIntake {
   }
 
   async alarm() {
+    if (!this.writer) throw new Error('Newsletter delivery is disabled.');
     // Keep a durable retry scheduled before contacting Firebase.
     await this.storage.setAlarm(Date.now() + retryMs);
     const jobs = await this.storage.list({ prefix: 'job:', limit: 20 });

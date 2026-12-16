@@ -1,5 +1,7 @@
 # Paystack test checkout
 
+> [Phase 5 isolation](STAGING.md) takes precedence. Hosted service settings are locked. The procedures below require a later review and explicit authorization.
+
 Phase 4 supports guest checkout through Paystack’s hosted payment page and private Orders and Ghana delivery zones in the Admin CMS. The production build ships with an empty Worker URL by default. The Worker implementation accepts test credentials and test-mode verification only. No administrator, customer or payment credentials belong in this repository.
 
 ## Activation is locked

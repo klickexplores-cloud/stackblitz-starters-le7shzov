@@ -1,5 +1,7 @@
 # Cloudinary Media Library
 
+> [Phase 5 isolation](STAGING.md) takes precedence. Hosted service settings are locked. The procedures below require a later review and explicit authorization.
+
 ## Scope
 
 Open **Administration → Media Library**. Existing Firestore media remains visible and usable without a Worker. The managed library supports private previews, folder labels, current-page search and filters, edit and crop controls, upload progress, explicit publication, replacement, seven-day managed rollback, and deletion review. Existing information-page, product, homepage and branding pickers use the published media collection. The Media Library also updates images on existing published collections.

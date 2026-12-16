@@ -1,6 +1,8 @@
+import { serviceApproved } from '../config/service-isolation.mjs';
 import { CloudinaryImages } from './cloudinary.mjs';
 import { verifyPrivateDelivery } from './private-proof.mjs';
 
+if (!serviceApproved('media', process.env)) throw new Error('Media staging has not been approved.');
 if (process.env.MEDIA_ENVIRONMENT !== 'staging' || !process.env.CLOUDINARY_PROBE_PUBLIC_ID) {
   throw new Error('Set MEDIA_ENVIRONMENT=staging and provide the public ID of a synthetic authenticated fixture.');
 }
