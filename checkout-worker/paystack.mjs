@@ -18,16 +18,20 @@ export class PaystackTest {
   }
 
   async request(path, body) {
+    let scope = 'outage';
     try {
       const response = await this.fetcher('https://api.paystack.co/transaction/' + path, {
         method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(8000),
         headers: { Authorization: 'Bearer ' + this.secret, 'Content-Type': 'application/json' },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
+      // A request-specific rejection is ambiguous. No HTTP code proves
+      // absence of a payment, and there is no merchant-specific classifier.
+      if ([400,404,422].includes(response.status)) scope = 'ambiguous';
       const result = await response.json();
       if (response.ok && result.status === true && result.data) return result.data;
     } catch { /* A provider timeout leaves the attempt pending for reconciliation. */ }
-    throw new MediaError(503, 'Payment provider confirmation is temporarily unavailable.');
+    throw Object.assign(new MediaError(503, 'Payment provider confirmation is temporarily unavailable.'), { scope });
   }
 
   async initialize(order) {

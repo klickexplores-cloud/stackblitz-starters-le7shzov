@@ -700,7 +700,8 @@ service cloud.firestore {
     function validOrderCreate(id, value) {
       return id.matches('^[a-f0-9]{64}$') && value.keys().hasOnly(['fingerprint', 'reference', 'quote',
           'productIds', 'contact', 'payment', 'hold', 'fulfillment', 'authorization', 'cancelRequested',
-          'createdAt', 'expiresAt', 'nextAt', 'holdUntil', 'initialization', 'permit', 'failures', 'faultAt', 'guestUntil'])
+          'createdAt', 'expiresAt', 'nextAt', 'holdUntil', 'initialization', 'permit', 'failures', 'faultAt', 'guestUntil', 'exceptionAt', 'lastAttempt'])
+        && value.lastAttempt == 0 && value.exceptionAt == 9007199254740991
         && value.holdUntil == value.expiresAt && value.expiresAt == value.createdAt + 900000
         && value.guestUntil == value.createdAt + 86400000 && value.initialization == 'attempting'
         && validPermit(id,value) && allLocks(id,value)
@@ -717,21 +718,29 @@ service cloud.firestore {
       let before = resource.data;
       let after = request.resource.data;
       let event = getAfter(/databases/$(database)/documents/checkout_audit/$(after.staffEvent)).data;
-      return after.diff(before).affectedKeys().hasOnly(['fulfillment', 'refundReview', 'staffEvent', 'revoked', 'cancelRequested', 'authorization'])
-        && (after.get('revoked',false) == before.get('revoked',false)
-          || (event.action == 'revoke-session' && after.revoked == true))
-        && after.staffEvent != before.get('staffEvent', '')
+      let changed = after.diff(before).affectedKeys();
+      return after.staffEvent != before.get('staffEvent', '')
+        && !exists(/databases/$(database)/documents/checkout_audit/$(after.staffEvent))
         && event.actor == request.auth.uid && event.order == id && event.at == request.time
-        && ((after.fulfillment == before.fulfillment)
-          || (before.payment == 'paid' && before.hold == 'sold' && (
-            (before.fulfillment == 'unfulfilled' && after.fulfillment == 'processing')
-            || (before.fulfillment == 'processing' && after.fulfillment == 'dispatched')
-            || (before.fulfillment == 'dispatched' && after.fulfillment == 'delivered'))))
-        && after.get('refundReview', false) is bool
-        && (after.get('refundReview', false) == before.get('refundReview', false) || before.payment in ['paid', 'review'])
-        && ((after.cancelRequested == before.cancelRequested && after.authorization == before.authorization)
-          || (event.action == 'cancel-requested' && before.payment == 'pending' && before.hold == 'held'
-            && !before.cancelRequested && after.cancelRequested == true && after.authorization == null));
+        && (
+          (event.action == after.fulfillment && before.payment == 'paid' && before.hold == 'sold'
+            && changed.hasOnly(['staffEvent','fulfillment'])
+            && ((before.fulfillment == 'unfulfilled' && after.fulfillment == 'processing')
+              || (before.fulfillment == 'processing' && after.fulfillment == 'dispatched')
+              || (before.fulfillment == 'dispatched' && after.fulfillment == 'delivered')))
+          || (event.action == 'revoke-session' && changed.hasOnly(['staffEvent','revoked'])
+            && !before.get('revoked',false) && after.revoked == true)
+          || (event.action == 'cancel-requested' && changed.hasOnly(['staffEvent','cancelRequested','authorization'])
+            && before.payment == 'pending' && before.hold == 'held'
+            && !before.cancelRequested && after.cancelRequested == true && after.authorization == null)
+          || (event.action == 'refund-review' && changed.hasOnly(['staffEvent','refundReview'])
+            && before.payment in ['paid','review'] && !before.get('refundReview',false) && after.refundReview == true)
+          || (event.action == 'resolve-exception' && changed.hasOnly(['staffEvent','exceptionResolved','exceptionAt'])
+            && before.hold == 'released' && before.exceptionAt < 9007199254740991
+            && !before.get('exceptionResolved',false) && after.exceptionResolved == true && after.exceptionAt == 9007199254740991)
+          || (event.action == 'close-refund-review' && changed.hasOnly(['staffEvent','refundReview'])
+            && before.refundReview == true && after.refundReview == false)
+        );
     }
 
     function checkoutPaymentClaim(id, value) {
@@ -754,7 +763,7 @@ service cloud.firestore {
       allow update: if (isCheckoutWriter()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['payment', 'hold', 'authorization',
           'cancelRequested', 'nextAt', 'exception', 'paidAt', 'method', 'providerId', 'permit',
-          'holdUntil', 'failures', 'faultAt', 'initialization'])
+          'holdUntil', 'failures', 'faultAt', 'initialization','exceptionAt','exceptionResolved','lastAttempt'])
         && (!resource.data.cancelRequested || request.resource.data.cancelRequested)
         && (!request.resource.data.cancelRequested || request.resource.data.payment != 'paid')
         && (request.resource.data.hold == 'held' || request.resource.data.authorization == null)
@@ -817,12 +826,14 @@ service cloud.firestore {
     }
 
     match /checkout_events/{id} {
-      allow read: if isCheckoutWriter();
-      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId','attempts','receivedAt','nextAt'])
+      allow read: if isCheckoutWriter() || isAdministrator();
+      allow create: if isCheckoutWriter() && request.resource.data.keys().hasOnly(['orderId','attempts','receivedAt','nextAt','watchAt'])
+        && request.resource.data.watchAt == request.resource.data.receivedAt
         && request.resource.data.attempts == 0 && request.resource.data.nextAt == request.resource.data.receivedAt;
       allow update: if isCheckoutWriter() && resource.data.nextAt != 9007199254740991
         && request.resource.data.orderId == resource.data.orderId
-        && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts','nextAt'])
+        && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attempts','nextAt','watchAt'])
+          && request.resource.data.watchAt in [resource.data.receivedAt,request.resource.data.nextAt]
           && request.resource.data.attempts == resource.data.attempts + 1
           && request.resource.data.nextAt <= request.time.toMillis() + 3660000)
           || validEventResolution(request.resource.data));
@@ -846,13 +857,40 @@ service cloud.firestore {
       allow get, create, update: if isCheckoutWriter();
     }
 
+    function validWorkerAudit(event) {
+      let path = /databases/$(database)/documents/checkout_orders/$(event.order);
+      let next = getAfter(path).data;
+      let action = event.action;
+      return (action == 'reserved' && !exists(path) && next.hold == 'held')
+        || (exists(path) && next != get(path).data && workerAction(action,get(path).data,next));
+    }
+
+    function workerAction(action, prior, next) {
+      return (action == 'payment-verified' && prior.hold == 'held' && next.payment == 'paid')
+        || (action == 'payment-failed' && prior.payment == 'pending' && next.payment in ['failed','cancelled'])
+        || (action == 'cancel-requested' && !prior.cancelRequested && next.cancelRequested)
+        || (action in ['initialization-ready','initialization-uncertain'] && prior.initialization == 'attempting'
+          && action == 'initialization-' + next.initialization)
+        || (action in ['hold-expired-verification-pending','initialization-escalated-stock-released']
+          && prior.hold == 'held' && next.hold == 'released' && next.payment == 'pending'
+          && ((action == 'initialization-escalated-stock-released') == (next.initialization != 'ready')))
+        || (action == 'manual-verification-required' && next.exception == 'verification-outstanding' && next.nextAt == 9007199254740991)
+        || (action in ['verification-mismatch','payment-already-claimed','late-or-cancelled-payment','success-event-conflicts-with-verification']
+          && next.payment == 'review' && next.exception == action && prior.get('exception','') != action);
+    }
+
     match /checkout_audit/{id} {
       allow read: if isAdministrator();
-      allow create: if isCheckoutWriter()
-        || (isAdministrator() && request.resource.data.keys().hasOnly(['order', 'action', 'at', 'actor'])
+      allow create: if request.resource.data.keys().hasOnly(['order','action','at','actor','note']) && (
+        (isCheckoutWriter() && request.resource.data.actor == '' && request.resource.data.at is int
+          && !('note' in request.resource.data) && validWorkerAudit(request.resource.data))
+        || (isAdministrator()
+          && ((request.resource.data.action in ['resolve-exception','close-refund-review'])
+            ? (request.resource.data.note is string && request.resource.data.note.size() >= 5 && request.resource.data.note.size() <= 300)
+            : !('note' in request.resource.data))
           && request.resource.data.actor == request.auth.uid && request.resource.data.at == request.time
-          && request.resource.data.action in ['processing', 'dispatched', 'delivered', 'refund-review', 'cancel-requested', 'revoke-session']
-          && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.order)).data.staffEvent == id);
+          && request.resource.data.action in ['processing', 'dispatched', 'delivered', 'refund-review', 'cancel-requested', 'revoke-session','resolve-exception','close-refund-review']
+          && getAfter(/databases/$(database)/documents/checkout_orders/$(request.resource.data.order)).data.staffEvent == id));
     }
 
     match /checkout_config/zones {

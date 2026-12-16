@@ -28,15 +28,24 @@ export class CheckoutFirestore extends ScopedStore {
     await this.verifier.commit([{ path, data }]);
   }
 
-  async due(collection, now, max = 8, field = 'nextAt') {
+  async due(collection, now, max = 8, field = 'nextAt', cursor, details = false) {
     const response = await this.request(this.base + ':runQuery', await this.writer(), 'POST', {
       structuredQuery: {
         from: [{ collectionId: collection }],
         where: { fieldFilter: { field: { fieldPath: field }, op: 'LESS_THAN_OR_EQUAL', value: { integerValue: String(now) } } },
+        orderBy: [field, '__name__'].map(fieldPath => ({ field: { fieldPath }, direction: 'ASCENDING' })),
+        ...(cursor ? { startAt: { before: false, values: [
+          { integerValue: String(cursor.at) }, { referenceValue: this.database + '/' + collection + '/' + cursor.id },
+        ] } } : {}),
+        select: { fields: [{fieldPath:field}] },
         limit: max,
       },
     });
     if (!response.ok) throw new MediaError(503, 'Checkout recovery could not read its queue.');
-    return (await response.json()).flatMap(({ document }) => document ? [document.name.split('/').at(-1)] : []);
+    return (await response.json()).flatMap(({ document }) => {
+      if (!document) return [];
+      const id = document.name.split('/').at(-1);
+      return [details ? { id, at: Number(document.fields[field].integerValue) } : id];
+    });
   }
 }

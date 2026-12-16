@@ -173,12 +173,11 @@ export async function commitProduct(database: Firestore, opened: ProductWorkspac
       const mediaIds = new Set([...fields.imageIds, ...(fields.seo?.ogImageId ? [fields.seo.ogImageId] : [])]);
       const claimRef = doc(database, 'product_slug_claims', productSlugClaim(fields.slug));
       const archiveRef = doc(database, 'product_legacy', opened.id);
-      const [claim, category, archive, images, hold] = await Promise.all([
+      const [claim, category, archive, images] = await Promise.all([
         transaction.get(claimRef),
         transaction.get(doc(database, 'categories', fields.categoryId)),
         transaction.get(archiveRef),
         Promise.all([...mediaIds].map((id) => transaction.get(doc(database, 'media', id)))),
-        transaction.get(doc(database, 'checkout_stock', opened.id)),
       ]);
       if (claim.exists() && claim.data().productId !== opened.id) throw new Error('That URL is assigned to another product.');
       if (category.data()?.status !== 'published' || category.data()?.rule) throw new Error('Choose a published product category. Smart collections use the merchandising settings.');
@@ -187,10 +186,6 @@ export async function commitProduct(database: Firestore, opened: ProductWorkspac
       }
       const before = stockSnapshot(previous);
       const after = stockSnapshot(fields);
-      if (hold.data()?.count > 0 && (version(before) !== version(after)
-        || version(previous?.colours ?? []) !== version(fields.colours))) {
-        throw new Error('This product has active checkout reservations. Wait for payment or expiry before publishing stock or colour changes.');
-      }
       if (version(before) !== version(after)) {
         const reason = adjustment?.reason.trim();
         if (!adjustment?.actor || !reason || reason.length > 300) throw new Error('Enter a reason for the inventory adjustment.');

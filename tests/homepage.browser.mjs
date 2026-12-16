@@ -691,6 +691,32 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
     await editor.text('Fulfillment updated.');
     await editor.metrics(390);
     assert.ok(await editor.evaluate('document.documentElement.scrollWidth <= innerWidth'));
+    await put('checkout_orders/old-review',asFields({createdAt:1,reference:'old-review',payment:'review',hold:'released',
+      fulfillment:'unfulfilled',exceptionAt:2,exception:'late-or-cancelled-payment',refundReview:true,
+      contact:{name:'Earlier investigation'},quote:{total:1234,lines:[{name:{},quantity:[]}]}}));
+    for (let start=0;start<60;start+=10) await Promise.all(Array.from({length:10},(_,i)=>
+      put('checkout_orders/recent-'+(start+i),asFields({createdAt:Date.now()+start+i,reference:'recent-'+(start+i),payment:'failed'}))));
+    await editor.text('recent-59');
+    await press(editor,'Next page');
+    await editor.text('Page 2');
+    await press(editor,'Payment exceptions');
+    await editor.text('old-review');
+    await editor.evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('old-review')).click()");
+    await editor.text('Earlier investigation');
+    await editor.text('First detected');
+    await editor.text('Resolve investigation');
+    for(const width of [390,1440]) {
+      await editor.metrics(width);
+      assert.ok(await editor.evaluate('document.documentElement.scrollWidth <= innerWidth'));
+    }
+    await press(editor,'Refund review');
+    await editor.text('old-review');
+    await editor.field('Exact order reference',reference);
+    await press(editor,'Find order');
+    await editor.text(reference);
+    await press(editor,'Count unresolved payments');
+    await editor.text('unresolved notifications');
+
   });
 
 });

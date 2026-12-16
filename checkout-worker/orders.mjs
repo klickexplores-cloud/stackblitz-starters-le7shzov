@@ -2,7 +2,7 @@ import { MediaError as CheckoutError } from '../media-worker/firebase.mjs';
 import { contact, hash, integer, moveStock, priceCart } from './catalogue.mjs';
 import { referenceFormat } from './paystack.mjs';
 
-const paused = Number.MAX_SAFE_INTEGER;
+import { acquire, counters, health as recoveryHealth, schedule, never as paused } from './recovery.mjs';
 const holdMs = 15 * 60_000;
 const pendingRetry = 60_000;
 const lateWindow = 7 * 86_400_000;
@@ -101,9 +101,10 @@ export class Orders {
       fingerprint, reference, quote, productIds, contact: details,
       payment: 'pending', hold: 'held', fulfillment: 'unfulfilled', authorization: null, cancelRequested: false,
       initialization: 'attempting', guestUntil: now + 86400000, holdUntil: now + holdMs,
-      failures: 0, faultAt: paused, permit: crypto.randomUUID(),
+      exceptionAt: paused, lastAttempt: 0, failures: 0, faultAt: paused, permit: crypto.randomUUID(),
       createdAt: now, expiresAt: now + holdMs, nextAt: now + pendingRetry,
     };
+    const run = crypto.randomUUID();
     try {
       const changes = products.map((item) => writeStock(item, quote.lines.filter((line) => line.productId === item.id), -1));
       await this.permit(id, order, changes);
@@ -111,7 +112,8 @@ export class Orders {
         (await this.store.due('checkout_orders', this.now(), 1, 'holdUntil')).length))
         throw new CheckoutError(503, 'Checkout is paused for inventory recovery.');
       await this.store.commit([
-        ...[revision, ...(health ? [health] : [])].map((previous) => ({ path: previous.path, previous, verify: true })),
+        { path: revision.path, previous: revision, verify: true },
+        ...(health ? [write(health, { ...health.data, healthy:false, running:true, run, at: this.now() })] : []),
         create(path, order), create(refPath(reference), { orderId: id }),
         { path: zone.path, previous: zone, verify: true },
         ...products.flatMap((item, index) => {
@@ -136,7 +138,9 @@ export class Orders {
     }
     // One durable attempt per reference. Retry persistence, never the external POST.
     let authorization = null;
-    try { authorization = await this.provider.initialize(order); } catch { /* unknown provider outcome */ }
+    let outage = false;
+    try { authorization = await this.provider.initialize(order); }
+    catch (error) { outage = error.scope === 'outage'; }
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const current = await this.store.get(path);
@@ -144,7 +148,11 @@ export class Orders {
         if (value.initialization !== 'attempting' || value.hold !== 'held' || value.cancelRequested || this.now() >= value.expiresAt)
           return guestOrder(value, this.now());
         const next = { ...value, authorization, initialization: authorization ? 'ready' : 'uncertain' };
-        await this.store.commit([write(current, next), audit(id, 'initialization-' + next.initialization, this.now())]);
+        if (!authorization) Object.assign(next, { exception:'initialization-uncertain', exceptionAt:this.now(),
+          faultAt:outage ? this.now() : paused });
+        const lease = health && await this.store.get(health.path);
+        const finish = lease?.data.run === run ? [write(lease, { ...health.data, healthy: !outage })] : [];
+        await this.store.commit([write(current, next), ...finish, audit(id, 'initialization-' + next.initialization, this.now())]);
         return guestOrder(next, this.now());
       } catch (error) {
         if (attempt === 2) throw new CheckoutError(503, 'Payment setup needs confirmation. Check this order before paying again.');
@@ -169,11 +177,22 @@ export class Orders {
     if (mode === 'cancel' && row.data.hold === 'held' && !row.data.cancelRequested) {
       await this.store.commit([write(row, { ...row.data, cancelRequested: true, authorization: null }), audit(id, 'cancel-requested', this.now())]);
     }
-    if (mode !== 'status') await this.reconcile(id);
+    if (mode !== 'status' && row.data.nextAt <= this.now()) {
+      // Close admission BEFORE external I/O, including when recording the
+      // outcome later fails. Never allow a guest to refresh Cron freshness.
+      const prior = await this.store.get('checkout_health/current');
+      const lease = await acquire(this.store, this.now(), prior);
+      if (lease) {
+        await this.reconcile(id);
+        const latest = await this.store.get(row.path);
+        const healthy = !!prior?.data.healthy && latest.data.faultAt === paused;
+        await this.store.commit([write(lease, { ...prior?.data, healthy, at: prior?.data.at ?? 0, running:false })]);
+      }
+    }
     return guestOrder((await this.store.get(row.path)).data, this.now());
   }
 
-  async reconcile(id, webhook = false) {
+  async reconcile(id, webhook = false, expired = false) {
     const row = await this.store.get(orderPath(id));
     if (!row) throw new CheckoutError(404, 'Order not found.');
     const order = row.data;
@@ -181,9 +200,10 @@ export class Orders {
     const reviewing = order.payment === 'review';
     if (reviewing && order.exception === 'late-or-cancelled-payment') return 'verified_late';
     if (reviewing && !webhook) return 'manual_review_required';
-    if (!webhook && order.nextAt > this.now()) return 'verification_pending';
-    let result;
-    try { result = await this.provider.verify(order.reference); } catch { /* keep verification due */ }
+    if (!expired && !webhook && order.nextAt > this.now()) return 'verification_pending';
+    let result, scope;
+    try { result = await this.provider.verify(order.reference); }
+    catch (error) { scope = error.scope ?? 'outage'; }
     const now = this.now();
     const matches = result?.domain === 'test' && result.reference === order.reference
       && result.amount === order.quote.total && result.currency === 'GHS';
@@ -219,22 +239,32 @@ export class Orders {
     }
     const failed = !matches || !['pending','ongoing','processing','queued'].includes(result?.status);
     const failures = failed ? order.failures + 1 : 0;
+    const setup = order.initialization !== 'ready';
+    const escalated = setup && now >= order.expiresAt;
+    const isolated = ['unknown-reference', 'ambiguous'].includes(scope);
+    const reason = scope === 'unknown-reference' ? 'reference-unconfirmed' : 'initialization-investigation';
     const retry = {
-      failures, faultAt: failed ? Math.min(order.faultAt, now) : paused,
+      lastAttempt: now, failures, faultAt: failed && !isolated ? Math.min(order.faultAt, now) : paused,
+      ...((failed || setup || webhook) && !order.exceptionResolved ? {
+        exception: escalated ? reason : setup ? 'initialization-uncertain' : webhook ? 'notification-pending' : 'verification-retry',
+        exceptionAt: Math.min(order.exceptionAt ?? paused, now),
+      } : {}),
       initialization: order.initialization === 'attempting' ? 'uncertain' : order.initialization,
       nextAt: now + (failed ? delay(failures) : order.hold === 'held' ? pendingRetry : 30 * pendingRetry),
     };
+    if (!failed && now >= order.expiresAt) retry.nextAt = now + 30 * pendingRetry;
+    if (escalated && !webhook && isolated) retry.nextAt = now + 6 * 3600000;
     if (order.hold === 'held' && now >= order.expiresAt) {
-      await this.transition(row, { ...retry, hold: 'released', payment: 'pending' }, 'hold-expired-verification-pending');
-    } else if (order.hold === 'released' && now >= order.expiresAt + lateWindow && !failed && !webhook) {
+      await this.transition(row, { ...retry, hold: 'released', payment: 'pending' }, escalated ? 'initialization-escalated-stock-released' : 'hold-expired-verification-pending');
+    } else if (order.hold === 'released' && now >= order.expiresAt + lateWindow && !failed && !webhook && !setup) {
       // End routine polling only. A signed success event retains its own queue.
-      await this.store.commit([write(row, { ...order, ...retry, nextAt: paused, exception: 'verification-outstanding' }),
+      await this.store.commit([write(row, { ...order, ...retry, nextAt: paused, exception: 'verification-outstanding', exceptionAt: now, exceptionResolved:false }),
         audit(id, 'manual-verification-required', now)]);
     } else {
       if (order.hold === 'held') retry.nextAt = Math.min(order.expiresAt, retry.nextAt);
       await this.store.commit([write(row, { ...order, ...retry })]);
     }
-    return 'verification_pending';
+    return failed ? 'verification_failed' : 'verification_pending';
   }
 
   async review(row, exception, evidence = {}) {
@@ -246,6 +276,14 @@ export class Orders {
     const order = row.data;
     const next = { ...order, failures: 0, faultAt: paused, ...changes, authorization: null, holdUntil: paused };
     if (order.hold === 'held' && next.hold === 'released') next.permit = crypto.randomUUID();
+    next.lastAttempt = this.now();
+    if (next.payment === 'review') {
+      next.exceptionAt = Math.min(order.exceptionAt ?? paused, next.lastAttempt);
+      next.exceptionResolved = false;
+    } else if (next.payment !== 'pending') {
+      next.exceptionAt = paused;
+      next.exception = '';
+    }
     const writes = [write(row, next), audit(row.id, action, this.now())];
 
     if (order.hold === 'held' && next.hold !== 'held') {
@@ -265,6 +303,12 @@ export class Orders {
     if (next.hold === 'sold' && this.now() >= order.expiresAt)
       throw new CheckoutError(409, 'Reservation deadline reached. Verification will retry.');
     await this.store.commit(writes);
+    if (this.metrics) {
+      if (next.payment === 'paid') this.metrics.verifiedPayments++;
+      if (action === 'late-or-cancelled-payment') this.metrics.verifiedLate++;
+      if (order.hold === 'held' && next.hold === 'released') this.metrics.released++;
+      if (action === 'initialization-escalated-stock-released') this.metrics.initializationExceptions++;
+    }
   }
 
   async acceptEvent(event) {
@@ -276,63 +320,61 @@ export class Orders {
     const key = await hash('charge.success:' + reference);
     const path = 'checkout_events/' + key;
     if (await this.store.get(path)) return;
-    try { await this.store.commit([create(path, { orderId: mapping.data.orderId, nextAt: this.now(), receivedAt: this.now(), attempts: 0 })]); }
+    const receivedAt = this.now();
+    try { await this.store.commit([create(path, { orderId: mapping.data.orderId, nextAt: receivedAt, receivedAt, watchAt:receivedAt, attempts: 0 })]); }
     catch (error) { if (error.status !== 409 || !await this.store.get(path)) throw error; }
   }
 
-  async processItem(collection, id) {
+  async processItem(collection, id, metrics) {
     const event = collection === 'checkout_events';
     const row = await this.store.get(collection + '/' + id);
-    if (!row || row.data.nextAt > this.now()) return false;
+    if (!row) return;
+    const expired = !event && row.data.holdUntil <= this.now();
+    if (!expired && row.data.nextAt > this.now()) return;
+    let processingError = false;
     const attempts = (event ? row.data.attempts : row.data.failures) + 1;
     try {
-      const outcome = await this.reconcile(event ? row.data.orderId : id, event);
-      if (!event) return true;
+      const outcome = await this.reconcile(event ? row.data.orderId : id, event, expired);
+      if (outcome === 'verification_failed') metrics.verificationFailures++;
+      if (outcome.startsWith('verification_')) metrics.deferred++;
+      if (!event) return;
       if (outcome === 'verified_paid' || outcome === 'verified_late') {
-        await this.store.commit([write(row, { ...row.data, nextAt: paused, acceptedAt: row.data.receivedAt, receivedAt: paused, processedAt: this.now(), outcome })]);
-        return true;
+        await this.store.commit([write(row, { ...row.data, nextAt: paused, acceptedAt: row.data.receivedAt,
+          receivedAt: paused, watchAt:paused, processedAt: this.now(), outcome })]);
+        return;
       }
-      // Even staff escalations retain a bounded verification retry.
     } catch {
+      processingError = true;
+      metrics.processingFailures++;
       if (!event) {
-        await this.store.commit([write(row, { ...row.data, failures: attempts,
+        await this.store.commit([write(row, { ...row.data, failures: attempts, lastAttempt:this.now(),
+          exception:'inventory-reconciliation', exceptionResolved:false,
+          exceptionAt: Math.min(this.now(), row.data.exceptionAt ?? paused),
           faultAt: Math.min(this.now(), row.data.faultAt), nextAt: this.now() + delay(attempts) })]);
-        return false;
+        return;
       }
     }
-    await this.store.commit([write(row, { ...row.data, attempts, nextAt: this.now() + delay(attempts) })]);
-    return false;
+    const nextAt = this.now() + delay(attempts);
+    // Unresolved notifications stay visible from receivedAt. Only stalled
+    // processing (not a scheduled payment retry) ages the admission watchdog.
+    await this.store.commit([write(row, { ...row.data, attempts, nextAt,
+      watchAt: processingError ? row.data.receivedAt : nextAt })]);
+  }
+
+  async runBatch(work, state) {
+    const metrics = counters();
+    this.metrics = metrics;
+    for (const [collection,id] of work) {
+      const before = metrics.processingFailures;
+      try { await this.processItem(collection, id, metrics); }
+      catch { if (metrics.processingFailures === before) metrics.processingFailures++; }
+    }
+    this.metrics = undefined;
+    return recoveryHealth(this.store, this.now(), metrics, state, work.length === 0);
   }
 
   async recover(turn = 0) {
-    let progressed = 0, failed = 0;
-    // Look ahead past unwritable rows. Rotate the second slot if even backoff writes fail.
-    const events = await this.store.due('checkout_events', this.now(), 12);
-    const orders = await this.store.due('checkout_orders', this.now(), 12);
-    for (const [collection, ids, capacity] of [
-      ['checkout_orders', orders, events.length ? 1 : 2], ['checkout_events', events, 1],
-    ]) {
-      if (ids.length > capacity) {
-        const index = capacity - 1 + (turn % (ids.length - capacity + 1));
-        ids[capacity - 1] = ids[index];
-      }
-      for (const id of ids.slice(0, capacity)) {
-        try {
-          if (await this.processItem(collection, id)) progressed++;
-          else failed++;
-        } catch { failed++; }
-      }
-    }
-    const oldest = async (collection, field, cutoff) => {
-      const [id] = await this.store.due(collection, cutoff, 1, field);
-      return id ? (await this.store.get(collection + '/' + id))?.data[field] ?? 0 : paused;
-    };
-    const at = this.now();
-    const [hold, fault, event, due] = await Promise.all([
-      oldest('checkout_orders','holdUntil',at), oldest('checkout_orders','faultAt',at),
-      oldest('checkout_events','receivedAt',at), oldest('checkout_orders','nextAt',at),
-    ]);
-    const healthy = !failed && hold > at && fault > at && event > at - 180000 && due > at - 120000;
-    return { at, healthy, progressed, failed, hold, fault, event, due, turn: turn + 1 };
+    const {work, ...state} = await schedule(this.store, this.now(), {turn});
+    return this.runBatch(work, state);
   }
 }

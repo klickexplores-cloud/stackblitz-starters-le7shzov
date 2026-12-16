@@ -3,6 +3,7 @@ import { readBody } from '../media-worker/library.mjs';
 import { matchesStage } from './isolation.mjs';
 import { hash } from './catalogue.mjs';
 import { CheckoutFirestore } from './firebase.mjs';
+import { scheduledRecovery } from './recovery.mjs';
 import { Orders } from './orders.mjs';
 import { PaystackTest, verifySignature } from './paystack.mjs';
 
@@ -98,7 +99,7 @@ export function createCheckoutWorker({ database, provider, now = Date.now } = {}
         await admitCatalogue(orders.store, now());
         if (path === '/quote') return json(await orders.quote(input));
         const heartbeat = await orders.store.get('checkout_health/current');
-        if (env.CHECKOUT_ACCEPT_NEW !== 'true' || heartbeat?.data.healthy !== true
+        if (env.CHECKOUT_ACCEPT_NEW !== 'true' || heartbeat?.data.schema !== 2 || heartbeat.data.healthy !== true
           || !(heartbeat.data.hold > now() && heartbeat.data.fault > now()
             && heartbeat.data.event > now() - 180000 && heartbeat.data.due > now() - 120000) || !Number.isSafeInteger(heartbeat?.data.at)
           || heartbeat.data.at > now() || now() - heartbeat.data.at > 180_000) {
@@ -113,18 +114,7 @@ export function createCheckoutWorker({ database, provider, now = Date.now } = {}
     },
     async scheduled(_event, env) {
       if (!active(env)) return;
-      const orders = service(env);
-
-      const path = 'checkout_health/current';
-      const previous = await orders.store.get(path);
-      if (previous?.data.running && now() - previous.data.at < 120000) return;
-      const turn = previous?.data.turn ?? 0;
-      const run = crypto.randomUUID();
-      await orders.store.commit([{ path, previous, data: { running: true, healthy: false, at: now(), run, turn } }]);
-      const lease = await orders.store.get(path);
-      if (lease?.data.run !== run) return;
-      const data = await orders.recover(turn);
-      await orders.store.commit([{ path, previous: lease, data }]);
+      await scheduledRecovery(service(env));
     },
   };
 }

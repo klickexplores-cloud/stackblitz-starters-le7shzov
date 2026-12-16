@@ -1018,7 +1018,10 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
       }
       await realCommit(writes);
     };
-    await orders.acceptEvent({event:'charge.success',data:{reference:reserved.reference,domain:'test'}});
+    let ticking = Date.now();
+    await new Orders(store,provider,()=>ticking++).acceptEvent({event:'charge.success',data:{reference:reserved.reference,domain:'test'}});
+    const receipt = (await store.get('checkout_events/' + await hash('charge.success:' + reserved.reference))).data;
+    assert.equal(receipt.nextAt,receipt.receivedAt);
     const eventKey = await hash('charge.success:' + reserved.reference);
     await denied(updateDoc(doc(writerDb, 'checkout_events', eventKey), {
       nextAt:Number.MAX_SAFE_INTEGER, processedAt:now, outcome:'verified_paid',
@@ -1028,12 +1031,27 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     await orders.recover();
     assert.equal((await getDoc(orderRef)).data().payment, 'paid');
     assert.equal((await store.get('checkout_events/' + eventKey)).data.outcome,'verified_paid');
+    const staff = (target,action,changes,actor='checkout-reviewer',note) => {
+      const task = writeBatch(adminDb), event = doc(collection(adminDb,'checkout_audit'));
+      task.update(target,{staffEvent:event.id,...changes});
+      task.set(event,{order:target.id,actor,action,at:serverTimestamp(),...(note?{note}:{})});
+      return task.commit();
+    };
+    await denied(staff(orderRef,'delivered',{fulfillment:'processing'}));
+    await denied(staff(orderRef,'processing',{fulfillment:'processing'},'other'));
+    await denied(staff(orderRef,'processing',{fulfillment:'processing',refundReview:true}));
+    await denied(staff(orderRef,'refund-review',{revoked:true}));
+    await denied(staff(orderRef,'cancel-requested',{cancelRequested:true}));
+    await denied(updateDoc(orderRef,{staffEvent:'missing',fulfillment:'processing'}));
     const event = doc(collection(adminDb, 'checkout_audit'));
     const batch = writeBatch(adminDb);
     batch.update(orderRef, { staffEvent: event.id, fulfillment:'processing' });
     batch.set(event, { order: id, actor:'checkout-reviewer', action:'processing', at:serverTimestamp() });
     await batch.commit();
     assert.equal((await getDoc(orderRef)).data().fulfillment, 'processing');
+    await denied(staff(orderRef,'processing',{fulfillment:'processing'}));
+    await denied(updateDoc(event,{action:'delivered'}));
+    await denied(deleteDoc(event));
     const extraIds = ['bulk-checkout-one', 'bulk-checkout-two', 'bulk-checkout-three'];
     await Promise.all(extraIds.map((productId) => fixture('products/' + productId, productFixture)));
     const maximum = { ...purchase, lines: extraIds.map((productId) => ({ ...purchase.lines[0], productId })) };
@@ -1067,9 +1085,96 @@ test('Firestore rules and starter import in the isolated emulator', async (t) =>
     revoke.update(orderRef,{staffEvent:revokeEvent.id,revoked:true});
     await revoke.commit();
     await assert.rejects(orders.guest(token,'status'),{status:404});
+    const lateRef=doc(adminDb,'checkout_orders',await hash(maxToken));
+    await denied(staff(lateRef,'resolve-exception',{exceptionResolved:true,exceptionAt:Number.MAX_SAFE_INTEGER}));
+    await staff(lateRef,'resolve-exception',{exceptionResolved:true,exceptionAt:Number.MAX_SAFE_INTEGER},undefined,'Checked with merchant');
+    assert.equal((await getDoc(lateRef)).data().payment,'review');
+    await staff(lateRef,'refund-review',{refundReview:true});
+    await staff(lateRef,'close-refund-review',{refundReview:false},undefined,'Reviewed outside checkout');
     await fixture('administrators/checkout-reviewer', { role: { booleanValue: false } });
+    await denied(staff(orderRef,'dispatched',{fulfillment:'dispatched'}));
+    await denied(getDocs(collection(adminDb,'checkout_events')));
     await denied(getDoc(orderRef));
     await denied(updateDoc(orderRef, { refundReview: true }));
+  });
+
+  await t.test('bounded CMS queues find old and multiple exceptions among 230 orders, including refunds and malformed records', async () => {
+    const server = await createServer({ configFile:false, server:{ middlewareMode:true,watch:null,ws:false } });
+    try {
+      const { orderQuery,pageSize } = await server.ssrLoadModule('/src/services/orderQueues.ts');
+      const owner = checkoutEmulator({ FIREBASE_PROJECT_ID:projectId, FIREBASE_API_KEY:'demo-key' });
+      owner.session = {token:'owner',expiry:Date.now()+60000};
+      await owner.commit(Array.from({length:230},(_,i)=>({path:'checkout_orders/cms-'+i,data:{
+        createdAt:Date.now()+i,reference:'sample-'+i,payment:i<3?'review':'failed',fulfillment:'unfulfilled',
+        exceptionAt:i<3?100+i:Number.MAX_SAFE_INTEGER,refundReview:i===0,
+        contact:i===5?{name:['malformed']}:{},quote:i===5?null:{total:1234},
+      }})));
+      const reader = checkoutEmulator({ FIREBASE_PROJECT_ID:projectId, FIREBASE_API_KEY:'demo-key' });
+      reader.session = {token:createMockUserToken({sub:'checkout-worker'},projectId),expiry:Date.now()+60000};
+      const first = await reader.due('checkout_orders',500,2,'exceptionAt',null,true);
+      assert.deepEqual(first.map(row=>row.id),['cms-0','cms-1']);
+      assert.deepEqual(await reader.due('checkout_orders',500,2,'exceptionAt',first.at(-1),true),[{id:'cms-2',at:102}]);
+      const find = (db,view,ref='',payment='',fulfillment='',cursor) => getDocs(orderQuery(db,view,ref,payment,fulfillment,cursor));
+      const recent = await find(admin,'Orders');
+      assert.equal(recent.size,26);
+      assert.ok(!recent.docs.some(d=>d.id==='cms-0'));
+      assert.equal((await find(admin,'Orders','sample-0')).docs[0].id,'cms-0');
+      assert.equal((await find(admin,'Refund review')).docs[0].id,'cms-0');
+      assert.equal((await find(admin,'Payment exceptions')).docs.filter(d=>d.id.startsWith('cms-')).length,3);
+      const ids = new Set();
+      let cursor;
+      do {
+        const list = await find(admin,'Orders','','failed','unfulfilled',cursor);
+        for(const d of list.docs.slice(0,pageSize)) { assert.ok(!ids.has(d.id)); ids.add(d.id); }
+        cursor = list.size>pageSize?list.docs[pageSize-1]:null;
+      } while(cursor);
+      assert.equal(ids.size,227);
+      for(const db of [guest,customer]) for(const view of ['Payment exceptions','Notifications','Refund review','Orders'])
+        await denied(find(db,view));
+    } finally { await server.close(); }
+  });
+
+  for (const legacy of [false,true]) await t.test('Product CMS compatibility with '+(legacy?'exact 71c5bab rules':'reservation-aware rules'), async () => {
+    const {execFileSync} = await import('node:child_process');
+    const rules = legacy ? execFileSync('git',['show','71c5bab3a128ebe45fd8d6c46dfd814699542fe7:firestore.rules'],{encoding:'utf8'})
+      : await readFile('firestore.rules','utf8');
+    const load = async content => {
+      const response = await fetch(`http://${host}:${port}/emulator/v1/projects/${projectId}:securityRules`,{
+        method:'PUT',body:JSON.stringify({rules:{files:[{content}]}}),
+      });
+      assert.ok(response.ok,await response.text());
+    };
+    await load(rules);
+    const server = await createServer({configFile:false,server:{middlewareMode:true,watch:null,ws:false}});
+    try {
+      const {commitProduct,loadProduct} = await server.ssrLoadModule('/src/services/products.ts');
+      const id='versions-'+(legacy?'main':'proposed');
+      const fields = { name:'Compatibility jacket',slug:id,description:'Jacket',categoryId:'product-category',price:90,
+        salePrice:50,imageIds:['product-front'],sizes:[{label:'M',stock:3}],colours:[{name:'Black',hex:'#000000'}],variantStock:[],specs:[] };
+      const apply=async (action,data=fields) => commitProduct(admin,await loadProduct(admin,id),action,data,{actor:'approved',reason:'Inventory check'});
+      if (legacy) await denied(getDoc(doc(admin,'checkout_stock',id)));
+      await apply('save');
+      await apply('publish');
+      await apply('publish',{...fields,price:100});
+      const adjusted={...fields,sizes:[{label:'L',stock:4}],colours:[{name:'Blue',hex:'#0000ff'}]};
+      await apply('publish',adjusted);
+      if (!legacy) {
+        await fixture('checkout_stock/'+id,{count:{integerValue:'1'},orderId:{stringValue:'test'},phase:{stringValue:'held'}});
+        await apply('publish',{...adjusted,price:110});
+        for (const invalid of [{...adjusted,colours:fields.colours},{...adjusted,sizes:fields.sizes}]) {
+          await apply('save',invalid);
+          await denied(apply('publish',invalid));
+        }
+        const live=(await getDoc(doc(admin,'products',id))).data();
+        assert.deepEqual(live.sizes,adjusted.sizes);
+        assert.deepEqual(live.colours,adjusted.colours);
+      }
+      await apply('archive');
+      await denied(loadProduct(customer,id));
+    } finally {
+      await server.close();
+      if(legacy) await load(await readFile('firestore.rules','utf8'));
+    }
   });
 
 });

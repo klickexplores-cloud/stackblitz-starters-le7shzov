@@ -27,7 +27,8 @@ export class FakePaystack {
     return 'https://checkout.paystack.com/' + order.reference;
   }
   async verify(reference) {
-    if (this.failVerification || !this.attempts.has(reference)) throw new MediaError(503, 'Simulated verification outage.');
+    if (!this.attempts.has(reference) && !this.failVerification) throw Object.assign(new Error('Synthetic missing reference'), { scope:'unknown-reference' });
+    if (this.failVerification) throw new MediaError(503, 'Simulated verification outage.');
     return this.attempts.get(reference);
   }
   result(reference, fields) { Object.assign(this.attempts.get(reference), fields); }
@@ -53,9 +54,11 @@ export class FakeCheckoutDatabase extends FakeMediaDatabase {
     return super.list(path, 'fixture', options);
   }
   async attest(path, data) { await this.commit([{ path, data }]); }
-  async due(collection, now, limit, field = 'nextAt') {
+  async due(collection, now, limit, field = 'nextAt', cursor, details = false) {
     return [...this.records.values()].filter((row) => row.path.startsWith(collection + '/') && row.data[field] <= now)
-      .sort((a, b) => a.data[field] - b.data[field]).slice(0, limit).map(({ id }) => id);
+      .map(({id,data}) => ({id,at:data[field]}))
+      .filter(r => !cursor || r.at > cursor.at || r.at === cursor.at && r.id > cursor.id)
+      .sort((a,b) => a.at-b.at || (a.id < b.id ? -1 : 1)).slice(0,limit).map(r => details ? r : r.id);
   }
 }
 
