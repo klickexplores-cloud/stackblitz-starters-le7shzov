@@ -119,6 +119,16 @@ test('staging rehearsal from locked database through import, revocation and roll
   assert.deepEqual(await initializeStarterContent(admin),{created:0,skipped:119});
   const paths = [...new Set(expected.map(record => record.path.split('/')[0]))];
   assert.equal(expected.filter(record => record.data.status === 'published').length,43);
+  // Seed outside the starter import. A successful admin read guards against testing a nonexistent path.
+  const orders = 'checkout_orders';
+  const orderPath = orders + '/synthetic';
+  const listOrders = db => getDocsFromServer(collection(db,orders));
+  await emulator('/v1/' + database + '/documents/' + orderPath, {
+    method:'PATCH', headers:{authorization:'Bearer owner','content-type':'application/json'},
+    body:JSON.stringify({fields:{synthetic:{booleanValue:true}}}),
+  });
+  assert.deepEqual((await get(admin,orderPath)).data(),{synthetic:true});
+  assert.deepEqual((await listOrders(admin)).docs.map(d => d.ref.path),[orderPath]);
   for (const db of [guest,user,tester,admin]) {
     await denied(setDoc(doc(db,membership),{enabled:true}));
     await denied(getDocsFromServer(collection(db,'staging_testers')));
@@ -128,7 +138,8 @@ test('staging rehearsal from locked database through import, revocation and roll
       await denied(get(db,sample));
       await denied(get(db,role));
       await denied(setDoc(doc(db,'categories/new'),{status:'published'}));
-      await denied(get(db,'orders/private'));
+      await denied(get(db,orderPath));
+      await denied(listOrders(db));
       await denied(get(db,'subscribers/private'));
     }
     if (db === guest || db === user) {
@@ -155,6 +166,8 @@ test('staging rehearsal from locked database through import, revocation and roll
   assert.equal((await get(admin,sample)).data().status,'draft');
   await setDoc(doc(admin,draft),{title:'Before revocation'});
   await setRole(false);
+  await denied(get(admin,orderPath));
+  await denied(listOrders(admin));
   await denied(get(admin,sample));
   await denied(get(admin,draft));
   await denied(setDoc(doc(admin,draft),{title:'After revocation'}));
