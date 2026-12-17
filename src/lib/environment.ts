@@ -3,7 +3,7 @@ type PublicEnv = Record<string, unknown>;
 type ApprovedStage = {
   origin: string;
   projectId: string;
-  apiKey: string;
+  apiKeySha256: string;
   appId: string;
 };
 
@@ -30,8 +30,7 @@ function fixtureOrigin(value: string) {
   return value;
 }
 
-export function validateEnvironment(env: PublicEnv, development: boolean, origin?: string,
-  stage: ApprovedStage | null = approvedStorefront) {
+function readSettings(env: PublicEnv) {
   const read = (key: string) => {
     const value = env[key];
     if (value === undefined || value === '') return '';
@@ -51,15 +50,37 @@ export function validateEnvironment(env: PublicEnv, development: boolean, origin
   const site = read('VITE_SITE_URL');
   const media = read('VITE_MEDIA_WORKER_URL');
   const checkout = read('VITE_CHECKOUT_WORKER_URL');
+  return { profile, flag, projectId, apiKey, authDomain, appId, site, media, checkout };
+}
+
+async function fingerprint(settings: ReturnType<typeof readSettings>): Promise<ApprovedStage> {
+  const { profile, flag, projectId, apiKey, authDomain, appId, site, media, checkout } = settings;
+  // Restrict the first pilot to a dedicated staging namespace and one Worker hostname.
+  if (profile !== 'staging' || flag || media || checkout ||
+      !/^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2}workers\.dev$/.test(site) ||
+      !/^klick-stage-[a-z0-9][a-z0-9-]{0,16}[a-z0-9]$/.test(projectId) ||
+      authDomain !== projectId + '.firebaseapp.com' ||
+      !/^1:[1-9]\d*:web:[a-f0-9]+$/.test(appId) ||
+      !/^AIza[A-Za-z0-9_-]{35}$/.test(apiKey)) reject();
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(apiKey));
+  const apiKeySha256 = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+  return { origin: site, projectId, appId, apiKeySha256 };
+}
+
+// Returns review material only. Does not establish project ownership or grant access.
+export function stagingPin(env: PublicEnv) {
+  return fingerprint(readSettings(env));
+}
+
+export async function validateEnvironment(env: PublicEnv, development: boolean, origin?: string,
+  stage: ApprovedStage | null = approvedStorefront) {
+  const settings = readSettings(env);
+  const { profile, flag, projectId, apiKey, authDomain, appId, site, media, checkout } = settings;
   const offline = { firebase: null, checkout: null, media: null, newsletter: null, turnstile: null };
   if (profile === 'staging') {
-    if (!stage || development || flag === 'true' || media || checkout ||
-        !/^https:\/\/[a-z0-9.-]+$/.test(stage.origin) || site !== stage.origin ||
-        (origin !== undefined && origin !== stage.origin) ||
-        !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(projectId) || projectId.startsWith('demo-') ||
-        projectId === 'klick-executive-collection' || projectId !== stage.projectId ||
-        authDomain !== projectId + '.firebaseapp.com' ||
-        !apiKey || apiKey !== stage.apiKey || !appId || appId !== stage.appId) reject();
+    if (!stage || development || (origin !== undefined && origin !== stage.origin) ||
+        site !== stage.origin || projectId !== stage.projectId || appId !== stage.appId ||
+        (await fingerprint(settings)).apiKeySha256 !== stage.apiKeySha256) reject();
     return { ...offline, profile, firebase: { projectId, authDomain, apiKey, appId } };
   }
   if (site && !loopback(site)) reject();
