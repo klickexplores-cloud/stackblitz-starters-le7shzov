@@ -1,0 +1,17 @@
+{
+  "expectedCounts": {
+    "site_settings/published": 1,
+    "categories/published": 12,
+    "homepage_sections/published": 9,
+    "media/published": 20,
+    "media/draft": 54,
+    "products/draft": 18,
+    "pages/published": 1,
+    "pages/draft": 4
+  },
+  "sampleDraft": {
+    "path": "products/ex-burgundy-2pc",
+    "categoryId": "suits",
+    "price": 3200
+  }
+}
