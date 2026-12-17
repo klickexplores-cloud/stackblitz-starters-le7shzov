@@ -1,3 +1,4 @@
+import { privateRules } from '../scripts/staging-rules.mjs';
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer } from 'node:http';
 import { Readable } from 'node:stream';
@@ -733,4 +734,55 @@ test('Homepage Builder, Website Settings and storefront regressions in Chromium'
 
   });
 
+  await t.test('private staging gates the storefront, isolates the CMS and follows live role changes', async () => {
+    // Insert the real gate only in this test build. Keep both SDKs on loopback.
+    const gated = { ...buildOptions, outDir: join(directory, 'private') };
+    await build({ build: gated, logLevel:'error', plugins:[{
+      name:'test-private-gate', enforce:'pre',
+      transform(code,id) {
+        if (id.endsWith('/src/main.tsx')) return code.replace("connections.profile === 'staging'", "connections.profile === 'emulator'");
+      },
+    }] });
+    const privateSite = await preview({ build:gated, preview:{host:'127.0.0.1', port:0} });
+    try {
+      const response = await fetch(root+'/emulator/v1/projects/'+project+':securityRules',{
+        method:'PUT',body:JSON.stringify({rules:{files:[{content:privateRules(rules)}]}}),
+      });
+      assert.ok(response.ok);
+      const testerEmail = 'tester-'+fixture+'@example.test';
+      const signup = await fetch('http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo-key',{
+        method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({email:testerEmail,password,returnSecureToken:true}),
+      });
+      assert.ok(signup.ok);
+      const membership = 'staging_testers/'+(await signup.json()).localId;
+      const browser = await openBrowser('private');
+      const url = 'http://127.0.0.1:'+privateSite.httpServer.address().port;
+      async function login(address) {
+        await browser.text('Sign in to staging');
+        await browser.input('[name=email]',address);
+        await browser.input('[name=password]',password);
+        await browser.click('Sign in to staging');
+      }
+      await browser.cmd('Page.navigate',{url:url+'/shop'});
+      await login(testerEmail);
+      await browser.text('Staging access denied.');
+      assert.equal(await browser.evaluate("!!document.querySelector('footer')"),false);
+      await put(membership,asFields({enabled:true}));
+      await browser.wait("!!document.querySelector('footer')",'tester storefront');
+      await browser.cmd('Page.navigate',{url:url+'/admin'});
+      await browser.text('This account does not have administrator access.');
+      await put(membership,asFields({enabled:false}));
+      await browser.text('Staging access denied.');
+      await browser.click('Sign out of staging');
+      await login(email);
+      await browser.text('Dashboard');
+      await browser.click('Sign out of staging');
+      await browser.text('Sign in to staging');
+    } finally {
+      const closing = privateSite.close();
+      privateSite.httpServer.closeAllConnections?.();
+      await closing;
+    }
+  });
 });
