@@ -16,10 +16,12 @@ Use the synthetic values in [.env.example](../.env.example) for local developmen
 
 The following provider and data procedures require separate approval. Do not perform them as part of Milestone 1.
 
-#### Review and publish rules manually
+#### Public storefront rules reference
+
+For private staging skip this section and the legacy cutover. Follow the [private staging checklist](FIRESTORE-REVIEW.md) only. Never publish the shared rules to private staging.
 
 1. Review [firestore.rules](../firestore.rules) and save a copy of the currently published rules from **Firestore Database → Rules**. Review the proposed file against any other application using this Firebase project. The Phase 1 rules deny storefront client access to orders, customer records, canonical subscribers and unlisted paths.
-2. On a staging project or the local emulator, confirm that storefront data has an explicit `status` of `published` or `draft`. Public reads filter by status in all six storefront collections, including `categories`, `media` and `site_settings`. For an existing database, finish the legacy cutover checklist below before switching the customer-facing app.
+2. On the local emulator, confirm that storefront data has an explicit `status` of `published` or `draft`. Public reads filter by status in all six storefront collections, including `categories`, `media` and `site_settings`. For an existing database, finish the legacy cutover checklist below before switching the customer-facing app.
 3. For your approved target project, open **Firestore Database → Rules**, paste the complete file and review the project name and changes. Select **Publish** only when ready. This is a rules-only Console action. The local tests and application never publish rules.
 4. Sign in once with the administrator and verify the role is accepted. Open the storefront in a separate signed-out browser. After loading, only published records should appear. Check that empty lists, read failures and retries behave as described below.
 
@@ -28,7 +30,7 @@ The following provider and data procedures require separate approval. Do not per
 1. Stage a representative copy of the six storefront collections. Include the existing `site_settings/main`, navigation, categories, products, their image references, homepage sections and information pages. Preserve document IDs. Verify the current administrator can read and update storefront documents through Firebase rules.
 2. In a private build, sign in at `/admin/login` and select **Scan for missing status**. Inspect each record without a `status`. For settings, categories and media previously used on the public storefront, choose **Published** only after checking the current public content and linked assets. Use **Draft** for unpublished material, and leave uncertain records unchanged while investigating. Records with an existing status, including invalid values, require separate review and are skipped by this audit.
 3. Select **Add selected statuses** for up to 40 records at a time. The transaction adds only the missing `status` field. It skips records with a new status, changed fields or a deletion since the audit. Rescan to review changes before trying again. Content IDs, data, navigation, images and section configurations stay intact.
-4. With the proposed rules active in staging, compare the guest storefront with the known public content, including the homepage, categories, product cards and image links. Check that statusless and draft records remain private. Capture the remaining audit paths that will stay private. For an eventual live cutover, use the private admin workflow and verified write access to finish classifying the existing public content before switching the public build. The homepage initializer is a separate create-only operation for missing starter records.
+4. With the shared rules active in the emulator, compare the guest storefront with the known public content, including the homepage, categories, product cards and image links. Check that statusless and draft records remain private. Capture the remaining audit paths that will stay private. For an eventual live cutover, use the private admin workflow and verified write access to finish classifying the existing public content before switching the public build. The homepage initializer is a separate create-only operation for missing starter records.
 
 #### Initialize the homepage
 
@@ -62,7 +64,7 @@ npm run build
 firebase emulators:exec --project demo-klick-phase1-rules --only firestore "npm run test:firebase"
 ```
 
-The rules suite clears and seeds only the fixed `demo-klick-phase1-rules` namespace on loopback port 8181. For a separate browser test, run `firebase emulators:start --project demo-klick-phase1 --only firestore,auth`. Supply a development-only configuration with `VITE_FIREBASE_USE_EMULATORS=true`, `VITE_FIREBASE_PROJECT_ID=demo-klick-phase1`, `VITE_FIREBASE_AUTH_DOMAIN=demo-klick-phase1.firebaseapp.com` and the synthetic values `VITE_FIREBASE_API_KEY=demo-key` and `VITE_FIREBASE_APP_ID=demo-app` with `VITE_KLICK_ENV=emulator`. Use ports 8181 for Firestore and 9199 for Auth. Create an Auth test user and its Boolean role document with a privileged emulator setup script or temporarily enable the Emulator UI in your local config. The emulator flag is rejected in production builds and for project IDs outside the `demo-` namespace.
+The rules suite clears and seeds only the fixed `demo-klick-phase1-rules` and `demo-klick-rehearsal` namespaces on loopback port 8181. For a separate browser test, run `firebase emulators:start --project demo-klick-phase1 --only firestore,auth`. Supply a development-only configuration with `VITE_FIREBASE_USE_EMULATORS=true`, `VITE_FIREBASE_PROJECT_ID=demo-klick-phase1`, `VITE_FIREBASE_AUTH_DOMAIN=demo-klick-phase1.firebaseapp.com` and the synthetic values `VITE_FIREBASE_API_KEY=demo-key` and `VITE_FIREBASE_APP_ID=demo-app` with `VITE_KLICK_ENV=emulator`. Use ports 8181 for Firestore and 9199 for Auth. Create an Auth test user and its Boolean role document with a privileged emulator setup script or temporarily enable the Emulator UI in your local config. The emulator flag is rejected in production builds and for project IDs outside the `demo-` namespace.
 
 ### 2. Cloudinary
 

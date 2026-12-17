@@ -247,8 +247,18 @@ service cloud.firestore {
     }
 
     function initialSettings(value) {
+      // The five bundled links exceed the expression budget when individually
+      // validated alongside the starter business settings. Match the entire
+      // ordered list (including every map key) or validate each custom link.
+      let navigation = value.get('navigation', []);
       return !value.keys().hasAny(['footer', 'brandMedia', 'theme', 'whatsapp'])
-        && settingsLinks(value.get('navigation', []), true);
+        && (navigation == [
+          {'label': 'New Arrivals', 'href': '/collections/new-arrivals'},
+          {'label': 'Shop', 'href': '/shop'},
+          {'label': 'Collections', 'href': '/shop', 'dropdown': 'collections'},
+          {'label': 'Sale', 'href': '/collections/promotions'},
+          {'label': 'About', 'href': '/about'}
+        ] || settingsLinks(navigation, true));
     }
 
     function settingsPublication(previous) {
